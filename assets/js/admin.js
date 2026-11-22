@@ -36,6 +36,39 @@ function addRoutingRuleEdit() {
 	container.insertAdjacentHTML( 'beforeend', html );
 }
 
+function nslOpenQrModal( url, title, slug ) {
+	const modal = document.getElementById( 'nsl-qr-modal' );
+	const canvas = document.getElementById( 'nsl-qr-canvas' );
+	if ( ! modal || ! canvas || 'undefined' === typeof NexuraQRCode ) {
+		return;
+	}
+	document.getElementById( 'nsl-qr-title' ).textContent = title || 'QR Code';
+	document.getElementById( 'nsl-qr-url' ).textContent = url;
+	modal.dataset.slug = slug || 'short-link';
+	NexuraQRCode.drawToCanvas( canvas, url, 512 );
+	modal.classList.add( 'active' );
+}
+
+function nslCloseQrModal() {
+	const modal = document.getElementById( 'nsl-qr-modal' );
+	if ( modal ) {
+		modal.classList.remove( 'active' );
+	}
+}
+
+function nslDownloadQr() {
+	const modal = document.getElementById( 'nsl-qr-modal' );
+	const canvas = document.getElementById( 'nsl-qr-canvas' );
+	if ( ! canvas ) {
+		return;
+	}
+	const slug = ( modal && modal.dataset.slug ) ? modal.dataset.slug.replace( /[^a-zA-Z0-9_-]/g, '-' ) : 'short-link';
+	const link = document.createElement( 'a' );
+	link.download = 'qr-' + slug + '.png';
+	link.href = canvas.toDataURL( 'image/png' );
+	link.click();
+}
+
 jQuery( document ).ready(
 	function ($) {
 		if ($( '#nsl-clicks-details-table' ).length > 0) {

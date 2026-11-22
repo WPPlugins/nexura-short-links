@@ -22,6 +22,7 @@ if ( isset( $nexura_short_links_settings['remove_data_uninstall'] ) && 1 == $nex
 	// Delete plugin options
 	delete_option( 'nexura_settings' );
 	delete_option( 'nexura_db_version' );
+	delete_option( 'nexura_digest_last_sent' );
 	// Clear scheduled cron jobs
 	wp_clear_scheduled_hook( 'nexura_email_digest_cron' );
 }

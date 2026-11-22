@@ -17,12 +17,52 @@ class Nexura_Short_Links_Admin_Menu {
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_scripts' ) );
 	}
 	/**
+	 * Get the required capability configured in plugin settings.
+	 */
+	private function get_required_cap() {
+		$settings     = get_option( 'nexura_settings', array() );
+		$allowed_caps = array( 'manage_options', 'edit_pages', 'publish_posts', 'edit_posts' );
+		$cap          = isset( $settings['minimum_role'] ) ? $settings['minimum_role'] : 'manage_options';
+		return in_array( $cap, $allowed_caps, true ) ? $cap : 'manage_options';
+	}
+	/**
+	 * Generate a unique slug (checking existing links in DB).
+	 */
+	private function generate_unique_slug( $slug = '', $length = 6, $exclude_id = 0 ) {
+		global $wpdb;
+		$settings = get_option( 'nexura_settings', array() );
+		$prefix   = isset( $settings['link_prefix'] ) ? trim( sanitize_text_field( $settings['link_prefix'] ), '/' ) : '';
+		if ( empty( $slug ) ) {
+			if ( $length < 4 ) {
+				$length = 4;
+			}
+			do {
+				$rand = wp_generate_password( $length, false, false );
+				$slug = $prefix ? $prefix . '/' . $rand : $rand;
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+				$exists = $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$wpdb->prefix}nexura_links WHERE slug = %s AND id != %d LIMIT 1", $slug, $exclude_id ) );
+			} while ( $exists );
+			return $slug;
+		}
+		$base_slug = $slug;
+		$suffix    = 1;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		while ( $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$wpdb->prefix}nexura_links WHERE slug = %s AND id != %d LIMIT 1", $slug, $exclude_id ) ) ) {
+			$slug = $base_slug . '-' . $suffix;
+			++$suffix;
+		}
+		return $slug;
+	}
+	/**
 	 * Process form submissions and GET actions before headers are sent.
 	 */
 	public function process_actions() {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 		$page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
 		if ( strpos( $page, 'nexura-short-links' ) !== 0 ) {
+			return;
+		}
+		if ( ! current_user_can( $this->get_required_cap() ) ) {
 			return;
 		}
 		$this->handle_form_submissions();
@@ -111,7 +151,8 @@ class Nexura_Short_Links_Admin_Menu {
 		wp_enqueue_style( 'datatables-css', NEXURA_SHORT_LINKS_URL . 'assets/css/vendor/jquery.dataTables.min.css', array(), '2.1.3' );
 		wp_enqueue_script( 'chart-js', NEXURA_SHORT_LINKS_URL . 'assets/js/vendor/chart.js', array(), '4.4.0', true );
 		wp_enqueue_script( 'datatables-js', NEXURA_SHORT_LINKS_URL . 'assets/js/vendor/jquery.dataTables.min.js', array( 'jquery' ), '2.1.3', true );
-		wp_enqueue_script( 'nexura-short-links-admin-js', NEXURA_SHORT_LINKS_URL . 'assets/js/admin.js', array( 'jquery', 'datatables-js' ), NEXURA_SHORT_LINKS_VERSION, true );
+		wp_enqueue_script( 'nexura-short-links-qrcode', NEXURA_SHORT_LINKS_URL . 'assets/js/qrcode.js', array(), NEXURA_SHORT_LINKS_VERSION, true );
+		wp_enqueue_script( 'nexura-short-links-admin-js', NEXURA_SHORT_LINKS_URL . 'assets/js/admin.js', array( 'jquery', 'datatables-js', 'nexura-short-links-qrcode' ), NEXURA_SHORT_LINKS_VERSION, true );
 	}
 	/**
 	 * Process CSV Export
@@ -119,7 +160,7 @@ class Nexura_Short_Links_Admin_Menu {
 	public function process_csv_export() {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 		if ( isset( $_GET['page'] ) && 'nexura-short-links-tools' === $_GET['page'] && isset( $_GET['action'] ) && 'export_csv' === $_GET['action'] ) {
-			if ( ! current_user_can( 'manage_options' ) ) {
+			if ( ! current_user_can( $this->get_required_cap() ) ) {
 				return;
 			}
 			check_admin_referer( 'nexura_export_csv' );
@@ -165,7 +206,7 @@ class Nexura_Short_Links_Admin_Menu {
 		// Handle sample CSV download.
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 		if ( isset( $_GET['page'] ) && 'nexura-short-links-import' === $_GET['page'] && isset( $_GET['action'] ) && 'sample_csv' === $_GET['action'] ) {
-			if ( ! current_user_can( 'manage_options' ) ) {
+			if ( ! current_user_can( $this->get_required_cap() ) ) {
 				return;
 			}
 			check_admin_referer( 'nexura_sample_csv' );
@@ -184,7 +225,7 @@ class Nexura_Short_Links_Admin_Menu {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 		$nexura_action = isset( $_POST['nexura_action'] ) ? sanitize_text_field( wp_unslash( $_POST['nexura_action'] ) ) : '';
 		if ( 'import_csv' === $nexura_action && isset( $_FILES['csv_file'] ) ) {
-			if ( ! current_user_can( 'manage_options' ) ) {
+			if ( ! current_user_can( $this->get_required_cap() ) ) {
 				return;
 			}
 			check_admin_referer( 'nexura_import_csv' );
@@ -212,9 +253,7 @@ class Nexura_Short_Links_Admin_Menu {
 					if ( empty( $target_url ) ) {
 						continue;
 					}
-					if ( empty( $slug ) ) {
-						$slug = wp_generate_password( 6, false, false );
-					}
+					$slug = $this->generate_unique_slug( $slug );
 					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 					$wpdb->insert(
 						$table,
@@ -396,15 +435,10 @@ class Nexura_Short_Links_Admin_Menu {
 		if ( empty( $target_url ) ) {
 			return; // Validation failed
 		}
-		// Auto-generate slug if empty
-		if ( empty( $slug ) ) {
-			$settings = get_option( 'nexura_settings', array() );
-			$length   = isset( $settings['slug_length'] ) ? absint( $settings['slug_length'] ) : 6;
-			if ( $length < 4 ) {
-				$length = 4;
-			}
-			$slug = wp_generate_password( $length, false, false );
-		}
+		// Auto-generate or ensure unique slug
+		$settings = get_option( 'nexura_settings', array() );
+		$length   = isset( $settings['slug_length'] ) ? absint( $settings['slug_length'] ) : 6;
+		$slug     = $this->generate_unique_slug( $slug, $length );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$wpdb->insert(
 			$wpdb->prefix . 'nexura_links',
@@ -510,10 +544,10 @@ class Nexura_Short_Links_Admin_Menu {
 		if ( ! $link_id || empty( $target_url ) ) {
 			return; // Validation failed
 		}
-		// Auto-generate slug if empty
-		if ( empty( $slug ) ) {
-			$slug = wp_generate_password( 6, false, false );
-		}
+		// Auto-generate or ensure unique slug (excluding current link ID)
+		$settings = get_option( 'nexura_settings', array() );
+		$length   = isset( $settings['slug_length'] ) ? absint( $settings['slug_length'] ) : 6;
+		$slug     = $this->generate_unique_slug( $slug, $length, $link_id );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$wpdb->update(
 			$wpdb->prefix . 'nexura_links',
@@ -563,6 +597,8 @@ class Nexura_Short_Links_Admin_Menu {
 				check_admin_referer( 'nexura_delete_link_' . $link_id );
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 				$wpdb->delete( $wpdb->prefix . 'nexura_links', array( 'id' => $link_id ), array( '%d' ) );
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+				$wpdb->delete( $wpdb->prefix . 'nexura_clicks', array( 'link_id' => $link_id ), array( '%d' ) );
 				wp_safe_redirect( admin_url( 'admin.php?page=nexura-short-links&deleted=1' ) );
 				exit;
 			}
@@ -571,6 +607,17 @@ class Nexura_Short_Links_Admin_Menu {
 				check_admin_referer( 'nexura_reset_stats_' . $link_id );
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 				$wpdb->delete( $wpdb->prefix . 'nexura_clicks', array( 'link_id' => $link_id ), array( '%d' ) );
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+				$wpdb->update(
+					$wpdb->prefix . 'nexura_links',
+					array(
+						'clicks'        => 0,
+						'unique_clicks' => 0,
+					),
+					array( 'id' => $link_id ),
+					array( '%d', '%d' ),
+					array( '%d' )
+				);
 				wp_safe_redirect( admin_url( 'admin.php?page=nexura-short-links&reset_stats=1' ) );
 				exit;
 			}
@@ -601,6 +648,8 @@ class Nexura_Short_Links_Admin_Menu {
 			check_admin_referer( 'nexura_delete_group_' . $group_id );
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$wpdb->delete( $wpdb->prefix . 'nexura_groups', array( 'id' => $group_id ), array( '%d' ) );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$wpdb->update( $wpdb->prefix . 'nexura_links', array( 'group_id' => 0 ), array( 'group_id' => $group_id ), array( '%d' ), array( '%d' ) );
 			wp_safe_redirect( admin_url( 'admin.php?page=nexura-short-links-groups&deleted=1' ) );
 			exit;
 		}
@@ -702,6 +751,12 @@ class Nexura_Short_Links_Admin_Menu {
 	 * Render the full page Add Link form.
 	 */
 	private function render_add_link_page() {
+		$settings       = get_option( 'nexura_settings', array() );
+		$default_type   = isset( $settings['default_type'] ) ? $settings['default_type'] : '307';
+		$def_nofollow   = isset( $settings['nofollow'] ) ? (int) $settings['nofollow'] : 1;
+		$def_sponsored  = isset( $settings['sponsored'] ) ? (int) $settings['sponsored'] : 0;
+		$def_forward    = isset( $settings['parameter_forwarding'] ) ? (int) $settings['parameter_forwarding'] : 0;
+		$def_tracking   = isset( $settings['tracking'] ) ? (int) $settings['tracking'] : 1;
 		?>
 		<div class="wrap nexura-short-links-wrap nexura-add-link-page">
 			<div style="display: flex; align-items: center; gap: 5px; margin-bottom: 20px; color: #64748b;">
@@ -743,10 +798,11 @@ class Nexura_Short_Links_Admin_Menu {
 						<label><?php
  esc_html_e( 'Redirection', 'nexura-short-links' ); ?></label>
 						<select name="type" class="nsl-input" style="max-width: 200px;">
-							<option value="307">307 (Temporary)</option>
-							<option value="301">301 (Permanent)</option>
-							<option value="302">302 (Temporary)</option>
-							<option value="cloak">Cloak (Iframe/Meta)</option>
+							<option value="307" <?php selected( $default_type, '307' ); ?>>307 (Temporary)</option>
+							<option value="301" <?php selected( $default_type, '301' ); ?>>301 (Permanent)</option>
+							<option value="302" <?php selected( $default_type, '302' ); ?>>302 (Temporary)</option>
+							<option value="cloak" <?php selected( $default_type, 'cloak' ); ?>>Cloak (Iframe)</option>
+							<option value="meta" <?php selected( $default_type, 'meta' ); ?>>Meta-Refresh</option>
 						</select>
 					</div>
 					
@@ -784,7 +840,7 @@ class Nexura_Short_Links_Admin_Menu {
 						<label><?php
  esc_html_e( 'No Follow', 'nexura-short-links' ); ?></label>
 						<label class="nsl-switch">
-							<input type="checkbox" name="is_nofollow" value="1" checked>
+							<input type="checkbox" name="is_nofollow" value="1" <?php checked( $def_nofollow, 1 ); ?>>
 							<span class="nsl-slider round"></span>
 						</label>
 					</div>
@@ -793,7 +849,7 @@ class Nexura_Short_Links_Admin_Menu {
 						<label><?php
  esc_html_e( 'Sponsored', 'nexura-short-links' ); ?></label>
 						<label class="nsl-switch">
-							<input type="checkbox" name="is_sponsored" value="1">
+							<input type="checkbox" name="is_sponsored" value="1" <?php checked( $def_sponsored, 1 ); ?>>
 							<span class="nsl-slider round"></span>
 						</label>
 					</div>
@@ -802,7 +858,7 @@ class Nexura_Short_Links_Admin_Menu {
 						<label><?php
  esc_html_e( 'Parameter Forwarding', 'nexura-short-links' ); ?></label>
 						<label class="nsl-switch">
-							<input type="checkbox" name="forward_params" value="1">
+							<input type="checkbox" name="forward_params" value="1" <?php checked( $def_forward, 1 ); ?>>
 							<span class="nsl-slider round"></span>
 						</label>
 					</div>
@@ -811,7 +867,7 @@ class Nexura_Short_Links_Admin_Menu {
 						<label><?php
  esc_html_e( 'Tracking', 'nexura-short-links' ); ?></label>
 						<label class="nsl-switch">
-							<input type="checkbox" name="is_tracking" value="1" checked>
+							<input type="checkbox" name="is_tracking" value="1" <?php checked( $def_tracking, 1 ); ?>>
 							<span class="nsl-slider round"></span>
 						</label>
 					</div>
@@ -900,6 +956,37 @@ class Nexura_Short_Links_Admin_Menu {
 				$list_table->display();
 				?>
 			</form>
+		</div>
+		<?php
+		$this->render_qr_modal();
+	}
+	/**
+	 * Render QR Code Modal.
+	 */
+	private function render_qr_modal() {
+		?>
+		<div id="nsl-qr-modal" class="nexura-modal-overlay" onclick="if(event.target===this) nslCloseQrModal();">
+			<div class="nexura-modal" style="max-width: 420px; text-align: center;">
+				<div class="nexura-modal-header">
+					<h3 id="nsl-qr-title"><?php esc_html_e( 'QR Code', 'nexura-short-links' ); ?></h3>
+					<button type="button" class="nexura-modal-close" onclick="nslCloseQrModal()">&times;</button>
+				</div>
+				<div class="nexura-modal-body">
+					<p id="nsl-qr-url" style="font-family: monospace; font-size: 12px; color: #475569; word-break: break-all; margin: 0 0 16px; background: #f8fafc; padding: 8px 10px; border-radius: 6px; border: 1px solid #e2e8f0;"></p>
+					<div style="display: flex; justify-content: center; margin-bottom: 18px;">
+						<canvas id="nsl-qr-canvas" style="width: 240px; height: 240px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff;"></canvas>
+					</div>
+					<div style="display: flex; gap: 10px; justify-content: center;">
+						<button type="button" class="nexura-btn nexura-btn-primary" style="background: #10b981; border-color: #10b981;" onclick="nslDownloadQr()">
+							<span class="dashicons dashicons-download" style="margin-right: 6px;"></span>
+							<?php esc_html_e( 'Download PNG', 'nexura-short-links' ); ?>
+						</button>
+						<button type="button" class="nexura-btn" style="border: 1px solid #cbd5e1; background: #f8fafc; color: #334155;" onclick="nslCloseQrModal()">
+							<?php esc_html_e( 'Close', 'nexura-short-links' ); ?>
+						</button>
+					</div>
+				</div>
+			</div>
 		</div>
 		<?php
 	}
@@ -1454,7 +1541,9 @@ class Nexura_Short_Links_Admin_Menu {
 							<option value="302" <?php
  selected( $link->type, '302' ); ?>>302 (Temporary)</option>
 							<option value="cloak" <?php
- selected( $link->type, 'cloak' ); ?>>Cloak (Iframe/Meta)</option>
+ selected( $link->type, 'cloak' ); ?>>Cloak (Iframe)</option>
+							<option value="meta" <?php
+ selected( $link->type, 'meta' ); ?>>Meta-Refresh</option>
 						</select>
 					</div>
 					
@@ -1625,6 +1714,8 @@ class Nexura_Short_Links_Admin_Menu {
 					<div style="margin-top: 30px; display: flex; gap: 10px;">
 						<button type="submit" class="nexura-btn nexura-btn-primary" style="background: #5b5cff; border-color: #5b5cff;"><?php
  esc_html_e( 'Update Link', 'nexura-short-links' ); ?></button>
+						<button type="button" class="nexura-btn" style="border: 1px solid #10b981; color: #10b981; background: transparent;" onclick="nslOpenQrModal('<?php echo esc_js( home_url( '/' . $link->slug ) ); ?>', '<?php echo esc_js( $link->title ? $link->title : $link->slug ); ?>', '<?php echo esc_js( $link->slug ); ?>')"><?php
+ esc_html_e( 'QR Code', 'nexura-short-links' ); ?></button>
 						<a href="?page=nexura-short-links" class="nexura-btn" style="border: 1px solid #5b5cff; color: #5b5cff; background: transparent;"><?php
  esc_html_e( 'Cancel', 'nexura-short-links' ); ?></a>
 					</div>
@@ -1632,6 +1723,7 @@ class Nexura_Short_Links_Admin_Menu {
 			</div>
 		</div>
 		<?php
+		$this->render_qr_modal();
 	}
 	/**
 	 * Render Dashboard Page
@@ -1646,8 +1738,6 @@ class Nexura_Short_Links_Admin_Menu {
 	 * Render Groups Page
 	 */
 	public function render_groups_page() {
-		$this->handle_form_submissions();
-		$this->handle_get_actions();
 		require_once plugin_dir_path( __FILE__ ) . 'class-groups-list-table.php';
 		$list_table = new Nexura_Short_Links_Groups_List_Table();
 		$list_table->prepare_items();
@@ -1885,13 +1975,47 @@ class Nexura_Short_Links_Admin_Menu {
 		<?php
 	}
 	/**
-	 * Render Resources Page
+	 * Detect Nexura Security plugin status (supports both free and pro folder slugs).
+	 *
+	 * @return array{active: bool, installed: bool, plugin_file: string}
 	 */
-	public function render_resources_page() {
+	private function get_nexura_security_status() {
 		if ( ! function_exists( 'is_plugin_active' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/plugin.php';
 		}
-		$is_ns_active       = defined( 'NEXURA_SECURITY_VERSION' ) || class_exists( 'Nexura_Security' ) || is_plugin_active( 'nexura-security/nexura-security.php' );
+		$candidates  = array(
+			'nexura-security/nexura-security.php',
+			'nexura-security-pro/nexura-security.php',
+		);
+		$plugin_file = $candidates[0];
+		$installed   = false;
+		$active      = defined( 'NEXURA_SECURITY_VERSION' ) || class_exists( 'Nexura_Security' ) || class_exists( 'Nexura_Security_Pro' );
+
+		foreach ( $candidates as $candidate ) {
+			if ( is_plugin_active( $candidate ) ) {
+				$active      = true;
+				$installed   = true;
+				$plugin_file = $candidate;
+				break;
+			}
+			if ( ! $installed && file_exists( WP_PLUGIN_DIR . '/' . $candidate ) ) {
+				$installed   = true;
+				$plugin_file = $candidate;
+			}
+		}
+
+		return array(
+			'active'      => $active,
+			'installed'   => $installed,
+			'plugin_file' => $plugin_file,
+		);
+	}
+	/**
+	 * Render Resources Page
+	 */
+	public function render_resources_page() {
+		$ns_status    = $this->get_nexura_security_status();
+		$is_ns_active = $ns_status['active'];
 		$nexura_site_domain = wp_parse_url( site_url(), PHP_URL_HOST );
 		$nexura_wa_message  = rawurlencode( 'Hello, I need support for my site: ' . $nexura_site_domain );
 		$nexura_wa_url      = 'https://wa.me/8801732593040?text=' . $nexura_wa_message;
@@ -1941,16 +2065,16 @@ class Nexura_Short_Links_Admin_Menu {
 							<div id="guide-creating" style="padding-bottom:22px;margin-bottom:22px;border-bottom:1px solid #f1f5f9;">
 								<h3 style="color:#3b82f6;font-size:16px;font-weight:700;margin:0 0 10px;display:flex;align-items:center;gap:8px;">
 									<span class="dashicons dashicons-admin-links"></span>
-									<?php esc_html_e( '1. Getting Started â€” Creating Short Links', 'nexura-short-links' ); ?>
+									<?php esc_html_e( '1. Getting Started — Creating Short Links', 'nexura-short-links' ); ?>
 								</h3>
 								<p style="color:#475569;font-size:14px;line-height:1.7;margin:0 0 10px;">
-									<?php esc_html_e( 'Go to Short Links â†’ All Links and click "Create New Link". Enter your destination URL. You can set a custom slug (e.g. /go/promo) or let the plugin generate a random one. Choose your redirect type:', 'nexura-short-links' ); ?>
+									<?php esc_html_e( 'Go to Short Links → All Links and click "Create New Link". Enter your destination URL. You can set a custom slug (e.g. /go/promo) or let the plugin generate a random one. Choose your redirect type:', 'nexura-short-links' ); ?>
 								</p>
 								<ul style="color:#475569;font-size:13px;line-height:1.8;margin:0;padding-left:20px;">
-									<li><strong>301</strong> â€” <?php esc_html_e( 'Permanent redirect (best for SEO, link juice passes through)', 'nexura-short-links' ); ?></li>
-									<li><strong>302/307</strong> â€” <?php esc_html_e( 'Temporary redirect (good for A/B testing or time-limited campaigns)', 'nexura-short-links' ); ?></li>
-									<li><strong><?php esc_html_e( 'Cloak', 'nexura-short-links' ); ?></strong> â€” <?php esc_html_e( 'Loads destination in a full-screen iframe. Your URL stays in the address bar.', 'nexura-short-links' ); ?></li>
-									<li><strong><?php esc_html_e( 'Meta-Refresh', 'nexura-short-links' ); ?></strong> â€” <?php esc_html_e( 'Shows an intermediate HTML page that instantly redirects. Required for retargeting pixels.', 'nexura-short-links' ); ?></li>
+									<li><strong>301</strong> — <?php esc_html_e( 'Permanent redirect (best for SEO, link juice passes through)', 'nexura-short-links' ); ?></li>
+									<li><strong>302/307</strong> — <?php esc_html_e( 'Temporary redirect (good for A/B testing or time-limited campaigns)', 'nexura-short-links' ); ?></li>
+									<li><strong><?php esc_html_e( 'Cloak', 'nexura-short-links' ); ?></strong> — <?php esc_html_e( 'Loads destination in a full-screen iframe. Your URL stays in the address bar.', 'nexura-short-links' ); ?></li>
+									<li><strong><?php esc_html_e( 'Meta-Refresh', 'nexura-short-links' ); ?></strong> — <?php esc_html_e( 'Shows an intermediate HTML page that instantly redirects. Required for retargeting pixels.', 'nexura-short-links' ); ?></li>
 								</ul>
 							</div>
 
@@ -1970,7 +2094,7 @@ class Nexura_Short_Links_Admin_Menu {
 									<li><?php esc_html_e( 'Bots are automatically excluded from analytics', 'nexura-short-links' ); ?></li>
 								</ul>
 								<p style="color:#64748b;font-size:13px;margin:10px 0 0;background:#f8fafc;padding:10px 14px;border-radius:6px;border-left:3px solid #8b5cf6;">
-									&#128161; <?php esc_html_e( 'To anonymise click data for GDPR compliance, go to Settings â†’ General â†’ Anonymise Clicks Data.', 'nexura-short-links' ); ?>
+									&#128161; <?php esc_html_e( 'To anonymise click data for GDPR compliance, go to Settings → General → Anonymise Clicks Data.', 'nexura-short-links' ); ?>
 								</p>
 							</div>
 
@@ -1984,8 +2108,8 @@ class Nexura_Short_Links_Admin_Menu {
 									<?php esc_html_e( 'Send visitors to different URLs based on their country or device. In the link editor, add routing rules under "Traffic Routing". Examples:', 'nexura-short-links' ); ?>
 								</p>
 								<ul style="color:#475569;font-size:13px;line-height:1.8;margin:0;padding-left:20px;">
-									<li><?php esc_html_e( 'Country: BD â†’ send to your Bengali landing page', 'nexura-short-links' ); ?></li>
-									<li><?php esc_html_e( 'Device: Mobile â†’ send to your App Store / Play Store link', 'nexura-short-links' ); ?></li>
+									<li><?php esc_html_e( 'Country: BD → send to your Bengali landing page', 'nexura-short-links' ); ?></li>
+									<li><?php esc_html_e( 'Device: Mobile → send to your App Store / Play Store link', 'nexura-short-links' ); ?></li>
 								</ul>
 								<p style="color:#64748b;font-size:13px;margin:10px 0 0;background:#fffbeb;padding:10px 14px;border-radius:6px;border-left:3px solid #f59e0b;">
 									&#9881; <?php esc_html_e( 'Country detection uses ip-api.com with a 24-hour cache per IP. Cloudflare users get instant detection via the CF-IPCountry header (zero API calls).', 'nexura-short-links' ); ?>
@@ -1999,7 +2123,7 @@ class Nexura_Short_Links_Admin_Menu {
 									<?php esc_html_e( '4. Cloaking & Meta-Refresh', 'nexura-short-links' ); ?>
 								</h3>
 								<p style="color:#475569;font-size:14px;line-height:1.7;margin:0;">
-									<strong><?php esc_html_e( 'Cloak:', 'nexura-short-links' ); ?></strong> <?php esc_html_e( 'Loads destination inside a full-screen iframe. Your short URL stays visible in the browser address bar â€” great for affiliate links.', 'nexura-short-links' ); ?>
+									<strong><?php esc_html_e( 'Cloak:', 'nexura-short-links' ); ?></strong> <?php esc_html_e( 'Loads destination inside a full-screen iframe. Your short URL stays visible in the browser address bar — great for affiliate links.', 'nexura-short-links' ); ?>
 									<br><strong><?php esc_html_e( 'Meta-Refresh:', 'nexura-short-links' ); ?></strong> <?php esc_html_e( 'Shows an intermediate HTML page that fires tracking pixels before sending the visitor onwards. Required if you use Retargeting.', 'nexura-short-links' ); ?>
 								</p>
 							</div>
@@ -2011,9 +2135,9 @@ class Nexura_Short_Links_Admin_Menu {
 									<?php esc_html_e( '5. Retargeting Pixels (Facebook & Google Analytics)', 'nexura-short-links' ); ?>
 								</h3>
 								<ol style="color:#475569;font-size:13px;line-height:1.8;margin:0;padding-left:20px;">
-									<li><?php esc_html_e( 'Go to Settings â†’ Display and enter your Facebook Pixel ID or Google Analytics Measurement ID (G-XXXXXXXXXX).', 'nexura-short-links' ); ?></li>
+									<li><?php esc_html_e( 'Go to Settings → Display and enter your Facebook Pixel ID or Google Analytics Measurement ID (G-XXXXXXXXXX).', 'nexura-short-links' ); ?></li>
 									<li><?php esc_html_e( 'When creating a link, choose "Cloak" or "Meta-Refresh" as the redirect type. Standard 301/302/307 redirects cannot fire pixels.', 'nexura-short-links' ); ?></li>
-									<li><?php esc_html_e( 'Every time a visitor hits your cloaked link, the pixel fires before they reach the destination â€” adding them to your retargeting audience.', 'nexura-short-links' ); ?></li>
+									<li><?php esc_html_e( 'Every time a visitor hits your cloaked link, the pixel fires before they reach the destination — adding them to your retargeting audience.', 'nexura-short-links' ); ?></li>
 								</ol>
 							</div>
 
@@ -2036,7 +2160,7 @@ class Nexura_Short_Links_Admin_Menu {
 									<?php esc_html_e( '7. UTM Parameter Builder', 'nexura-short-links' ); ?>
 								</h3>
 								<p style="color:#475569;font-size:14px;line-height:1.7;margin:0 0 10px;">
-									<?php esc_html_e( 'Add UTM parameters directly from the link editor â€” no manual URL editing required. Supported parameters:', 'nexura-short-links' ); ?>
+									<?php esc_html_e( 'Add UTM parameters directly from the link editor — no manual URL editing required. Supported parameters:', 'nexura-short-links' ); ?>
 								</p>
 								<div style="display:flex;flex-wrap:wrap;gap:8px;">
 									<?php foreach ( array( 'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content' ) as $utm ) : ?>
@@ -2063,10 +2187,10 @@ class Nexura_Short_Links_Admin_Menu {
 									<?php esc_html_e( '9. CSV Import & Export', 'nexura-short-links' ); ?>
 								</h3>
 								<p style="color:#475569;font-size:14px;line-height:1.7;margin:0 0 8px;">
-									<strong><?php esc_html_e( 'Export:', 'nexura-short-links' ); ?></strong> <?php esc_html_e( 'Go to Short Links â†’ Tools â†’ Export CSV to download all your links as a backup file.', 'nexura-short-links' ); ?>
+									<strong><?php esc_html_e( 'Export:', 'nexura-short-links' ); ?></strong> <?php esc_html_e( 'Go to Short Links → Tools → Export CSV to download all your links as a backup file.', 'nexura-short-links' ); ?>
 								</p>
 								<p style="color:#475569;font-size:14px;line-height:1.7;margin:0 0 8px;">
-									<strong><?php esc_html_e( 'Import:', 'nexura-short-links' ); ?></strong> <?php esc_html_e( 'Go to Short Links â†’ Import Links. Download the Sample CSV template to see the required column order, fill it in, then upload.', 'nexura-short-links' ); ?>
+									<strong><?php esc_html_e( 'Import:', 'nexura-short-links' ); ?></strong> <?php esc_html_e( 'Go to Short Links → Import Links. Download the Sample CSV template to see the required column order, fill it in, then upload.', 'nexura-short-links' ); ?>
 								</p>
 								<p style="color:#64748b;font-size:13px;margin:0;background:#f0fdf4;padding:10px 14px;border-radius:6px;border-left:3px solid #84cc16;">
 									&#128161; <?php esc_html_e( 'Column order: ID, Slug, Target URL, Title, Type, Group ID, Status, Is Nofollow, Is Sponsored, Forward Params, Is Tracking, Expire At, Password, Notes.', 'nexura-short-links' ); ?>
@@ -2083,7 +2207,7 @@ class Nexura_Short_Links_Admin_Menu {
 									<?php esc_html_e( 'Receive an automated email summary of your link analytics on a daily, weekly, or monthly schedule.', 'nexura-short-links' ); ?>
 								</p>
 								<ol style="color:#475569;font-size:13px;line-height:1.8;margin:0;padding-left:20px;">
-									<li><?php esc_html_e( 'Go to Settings â†’ Reports.', 'nexura-short-links' ); ?></li>
+									<li><?php esc_html_e( 'Go to Settings → Reports.', 'nexura-short-links' ); ?></li>
 									<li><?php esc_html_e( 'Enable "Email Digest" and choose a frequency (Daily / Weekly / Monthly).', 'nexura-short-links' ); ?></li>
 									<li><?php esc_html_e( 'Optionally set a send time and a list of recipient emails. If left blank, the site admin email is used.', 'nexura-short-links' ); ?></li>
 									<li><?php esc_html_e( 'Save Changes. The digest will be sent automatically via WordPress Cron.', 'nexura-short-links' ); ?></li>
@@ -2119,7 +2243,7 @@ class Nexura_Short_Links_Admin_Menu {
 								),
 								array(
 									__( 'How do I use retargeting pixels?', 'nexura-short-links' ),
-									__( 'Go to Settings â†’ Display, enter your Facebook Pixel ID or Google Analytics Measurement ID. Then when creating a link, choose "Cloak" or "Meta-Refresh". Standard 301/302/307 redirects cannot fire pixels.', 'nexura-short-links' ),
+									__( 'Go to Settings → Display, enter your Facebook Pixel ID or Google Analytics Measurement ID. Then when creating a link, choose "Cloak" or "Meta-Refresh". Standard 301/302/307 redirects cannot fire pixels.', 'nexura-short-links' ),
 								),
 								array(
 									__( 'How do I make my Email Digest actually send?', 'nexura-short-links' ),
@@ -2184,10 +2308,10 @@ class Nexura_Short_Links_Admin_Menu {
 						</div>
 					</div>
 					<?php else :
-						$plugin_path  = 'nexura-security/nexura-security.php';
-						$is_installed = file_exists( WP_PLUGIN_DIR . '/' . $plugin_path );
-						$btn_text     = $is_installed ? __( 'Activate Nexura Security', 'nexura-short-links' ) : __( 'Install Nexura Security â€” Free', 'nexura-short-links' );
-						$btn_link     = $is_installed ? wp_nonce_url( admin_url( 'plugins.php?action=activate&plugin=' . $plugin_path ), 'activate-plugin_' . $plugin_path ) : wp_nonce_url( self_admin_url( 'update.php?action=install-plugin&plugin=nexura-security' ), 'install-plugin_nexura-security' );
+						$plugin_path  = $ns_status['plugin_file'];
+						$is_installed = $ns_status['installed'];
+						$btn_text     = $is_installed ? __( 'Activate Nexura Security', 'nexura-short-links' ) : __( 'Install Nexura Security — Free', 'nexura-short-links' );
+						$btn_link     = $is_installed ? wp_nonce_url( admin_url( 'plugins.php?action=activate&plugin=' . rawurlencode( $plugin_path ) ), 'activate-plugin_' . $plugin_path ) : wp_nonce_url( self_admin_url( 'update.php?action=install-plugin&plugin=nexura-security' ), 'install-plugin_nexura-security' );
 					?>
 					<div style="background:#fff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.04);">
 						<div style="background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);padding:16px 20px;display:flex;align-items:center;gap:10px;border-bottom:1px solid #334155;">
@@ -2238,7 +2362,7 @@ class Nexura_Short_Links_Admin_Menu {
 		$tab = isset( $_GET['tab'] ) ? sanitize_text_field( wp_unslash( $_GET['tab'] ) ) : 'general';
 		// Handle save
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		if ( isset( $_POST['nexura_settings_nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['nexura_settings_nonce'] ) ), 'nexura_save_settings' ) ) {
+		if ( current_user_can( $this->get_required_cap() ) && isset( $_POST['nexura_settings_nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['nexura_settings_nonce'] ) ), 'nexura_save_settings' ) ) {
 			$options = get_option( 'nexura_settings', array() );
 			if ( 'general' === $tab ) {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
@@ -2539,7 +2663,7 @@ class Nexura_Short_Links_Admin_Menu {
 									<select name="password_page" class="nsl-input">
 										<option value="">Default password page</option>
 									</select>
-									<p class="description">Select a page containing the [url-shortify-password] shortcode for password protected links.</p>
+									<p class="description">Select a custom page for password-protected links (optional).</p>
 								</td>
 							</tr>
 							<tr>
@@ -2611,11 +2735,11 @@ class Nexura_Short_Links_Admin_Menu {
 						<table class="form-table">
 							<tr>
 								<th scope="row"><label><?php
- esc_html_e( 'How does URL Shortify get IPs?', 'nexura-short-links' ); ?></label></th>
+ esc_html_e( 'How does Nexura Short Links get IPs?', 'nexura-short-links' ); ?></label></th>
 								<td>
 									<div class="nsl-radio-group">
 										<label><input type="radio" name="get_ips_method" value="recommended" <?php
- checked( $options['get_ips_method'], 'recommended' ); ?>> Let URL Shortify use the most secure method to get visitor IP addresses. Prevents spoofing and works with most sites. (Recommended)</label>
+ checked( $options['get_ips_method'], 'recommended' ); ?>> Let Nexura Short Links use the most secure method to get visitor IP addresses. Prevents spoofing and works with most sites. (Recommended)</label>
 										<label><input type="radio" name="get_ips_method" value="remote_addr" <?php
  checked( $options['get_ips_method'], 'remote_addr' ); ?>> Use PHP's built in REMOTE_ADDR and don't use anything else. Very secure if this is compatible with your site.</label>
 										<label><input type="radio" name="get_ips_method" value="x_forwarded" <?php
@@ -2699,7 +2823,7 @@ class Nexura_Short_Links_Admin_Menu {
 						</div>
 						<div>
 							<div style="font-size: 11px; text-transform: uppercase; color: #94a3b8; font-weight: bold;"><?php esc_html_e( 'Last Sent', 'nexura-short-links' ); ?></div>
-							<div><?php echo $nexura_digest_last_sent ? esc_html( get_date_from_gmt( $nexura_digest_last_sent, 'd M Y H:i' ) ) : esc_html__( 'Never', 'nexura-short-links' ); ?></div>
+							<div><?php echo $nexura_digest_last_sent ? esc_html( wp_date( 'd M Y H:i', strtotime( $nexura_digest_last_sent ) ) ) : esc_html__( 'Never', 'nexura-short-links' ); ?></div>
 						</div>
 						<div>
 							<div style="font-size: 11px; text-transform: uppercase; color: #94a3b8; font-weight: bold;"><?php esc_html_e( 'Next Send', 'nexura-short-links' ); ?></div>
@@ -2798,15 +2922,17 @@ class Nexura_Short_Links_Admin_Menu {
 			<!-- Nexura Security Sidebar Card -->
 			<div style="flex: 0 0 280px; position: sticky; top: 32px;">
 				<?php
-				$nexura_sec_active    = is_plugin_active( 'nexura-security/nexura-security.php' );
-				$nexura_sec_installed = file_exists( WP_PLUGIN_DIR . '/nexura-security/nexura-security.php' );
+				$ns_status            = $this->get_nexura_security_status();
+				$nexura_sec_active    = $ns_status['active'];
+				$nexura_sec_installed = $ns_status['installed'];
+				$nexura_sec_file      = $ns_status['plugin_file'];
 				$nexura_sec_install   = wp_nonce_url(
 					self_admin_url( 'update.php?action=install-plugin&plugin=nexura-security' ),
 					'install-plugin_nexura-security'
 				);
 				$nexura_sec_activate  = wp_nonce_url(
-					self_admin_url( 'plugins.php?action=activate&plugin=nexura-security%2Fnexura-security.php' ),
-					'activate-plugin_nexura-security/nexura-security.php'
+					self_admin_url( 'plugins.php?action=activate&plugin=' . rawurlencode( $nexura_sec_file ) ),
+					'activate-plugin_' . $nexura_sec_file
 				);
 				if ( $nexura_sec_active ) : ?>
 				<!-- Active State -->
@@ -2846,10 +2972,10 @@ class Nexura_Short_Links_Admin_Menu {
 						</a>
 						<?php else : ?>
 						<a href="<?php echo esc_url( $nexura_sec_install ); ?>" style="display: block; background: linear-gradient(90deg, #5b5cff 0%, #7c3aed 100%); color: #fff; border-radius: 8px; padding: 11px 16px; font-size: 13px; font-weight: 600; text-decoration: none; text-align: center;">
-							&#8681; <?php esc_html_e( 'Install Nexura Security â€” Free', 'nexura-short-links' ); ?>
+							&#8681; <?php esc_html_e( 'Install Nexura Security — Free', 'nexura-short-links' ); ?>
 						</a>
 						<?php endif; ?>
-						<p style="margin: 12px 0 0; font-size: 11px; color: #94a3b8;"><?php esc_html_e( '100% Free Â· No credit card needed', 'nexura-short-links' ); ?></p>
+						<p style="margin: 12px 0 0; font-size: 11px; color: #94a3b8;"><?php esc_html_e( '100% Free · No credit card needed', 'nexura-short-links' ); ?></p>
 					</div>
 				</div>
 				<?php endif; ?>

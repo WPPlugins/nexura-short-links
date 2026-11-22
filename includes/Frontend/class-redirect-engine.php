@@ -91,8 +91,25 @@ class Nexura_Short_Links_Redirect_Engine {
 			$device = 'Tablet';
 		}
 
-		// Country detection — try headers first, then geo API with transient cache.
-		$country = $this->get_visitor_country( $ip_address );
+		// Country detection — skip external geo API if anonymise_all is active and no country routing rule exists.
+		$anonymise          = isset( $settings['anonymise_clicks'] ) ? $settings['anonymise_clicks'] : 'do_not_anonymise';
+		$needs_country_rule = false;
+		if ( ! empty( $link->routing_rules ) ) {
+			$parsed_rules = json_decode( $link->routing_rules, true );
+			if ( is_array( $parsed_rules ) ) {
+				foreach ( $parsed_rules as $r ) {
+					if ( isset( $r['type'] ) && 'country' === $r['type'] ) {
+						$needs_country_rule = true;
+						break;
+					}
+				}
+			}
+		}
+		if ( 'anonymise_all' === $anonymise && ! $needs_country_rule ) {
+			$country = 'Anonymous';
+		} else {
+			$country = $this->get_visitor_country( $ip_address );
+		}
 
 		// Log the click
 		if ( $link->is_tracking ) {
@@ -152,7 +169,8 @@ class Nexura_Short_Links_Redirect_Engine {
 		if ( $link->is_nofollow ) {
 			header( 'X-Robots-Tag: noindex, nofollow', true );
 		}
-		wp_safe_redirect( $target_url, $status_code );
+		// phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect -- Short links intentionally redirect to external destinations.
+		wp_redirect( $target_url, $status_code );
 		exit;
 	}
 	/**
@@ -176,7 +194,11 @@ class Nexura_Short_Links_Redirect_Engine {
 			exit;
 		}
 		$status_code = in_array( $link->type, array( '301', '302', '307' ), true ) ? (int) $link->type : 307;
-		wp_safe_redirect( $target_url, $status_code );
+		if ( $link->is_nofollow ) {
+			header( 'X-Robots-Tag: noindex, nofollow', true );
+		}
+		// phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect -- Short links intentionally redirect to external destinations.
+		wp_redirect( $target_url, $status_code );
 		exit;
 	}
 	/**
@@ -372,7 +394,20 @@ class Nexura_Short_Links_Redirect_Engine {
 	private function get_request_ip( $settings = array() ) {
 		$ip_method = isset( $settings['get_ips_method'] ) ? $settings['get_ips_method'] : 'remote_addr';
 		$ip_address = '';
-		if ( 'x_forwarded' === $ip_method && ! empty( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
+		if ( 'recommended' === $ip_method ) {
+			$remote_addr = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
+			if ( ! empty( $remote_addr ) && ! $this->is_local_ip( $remote_addr ) ) {
+				$ip_address = $remote_addr;
+			} elseif ( ! empty( $_SERVER['HTTP_CF_CONNECTING_IP'] ) ) {
+				$ip_address = sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_CONNECTING_IP'] ) );
+			} elseif ( ! empty( $_SERVER['HTTP_X_REAL_IP'] ) ) {
+				$ip_address = sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_REAL_IP'] ) );
+			} elseif ( ! empty( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
+				$ip_address = sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) );
+			} else {
+				$ip_address = $remote_addr;
+			}
+		} elseif ( 'x_forwarded' === $ip_method && ! empty( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
 			$ip_address = sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) );
 		} elseif ( 'cloudflare' === $ip_method && ! empty( $_SERVER['HTTP_CF_CONNECTING_IP'] ) ) {
 			$ip_address = sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_CONNECTING_IP'] ) );
@@ -397,9 +432,22 @@ class Nexura_Short_Links_Redirect_Engine {
 	 */
 	private function log_click( $link, $ip_address, $user_agent, $device, $country, $settings ) {
 		global $wpdb;
-		// Update total clicks
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->prefix}nexura_links SET clicks = clicks + 1 WHERE id = %d", $link->id ) );
+		// Check IP Anonymisation before unique-click check & insert.
+		$anonymise = isset( $settings['anonymise_clicks'] ) ? $settings['anonymise_clicks'] : 'do_not_anonymise';
+		$is_unique = false;
+		if ( 'do_not_anonymise' === $anonymise && ! empty( $ip_address ) ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$already_clicked = $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$wpdb->prefix}nexura_clicks WHERE link_id = %d AND ip_address = %s LIMIT 1", $link->id, $ip_address ) );
+			$is_unique       = empty( $already_clicked );
+		}
+		// Update total (and unique) clicks
+		if ( $is_unique ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->prefix}nexura_links SET clicks = clicks + 1, unique_clicks = unique_clicks + 1 WHERE id = %d", $link->id ) );
+		} else {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->prefix}nexura_links SET clicks = clicks + 1 WHERE id = %d", $link->id ) );
+		}
 		// Insert click log
 		$referrer = isset( $_SERVER['HTTP_REFERER'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_REFERER'] ) ) : '';
 		$host     = isset( $_SERVER['HTTP_HOST'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ) ) : '';
@@ -441,12 +489,15 @@ class Nexura_Short_Links_Redirect_Engine {
 		} elseif ( preg_match( '/iphone|ipad|ipod/i', $user_agent ) ) {
 			$platform = 'iOS';
 		}
-		// IP Anonymisation
-		$anonymise = isset( $settings['anonymise_clicks'] ) ? $settings['anonymise_clicks'] : 'do_not_anonymise';
+		// Apply IP / Personal Data Anonymisation
 		if ( 'anonymise_all' === $anonymise ) {
 			$ip_address = 'Anonymous';
 			$referrer   = 'Anonymous';
 			$user_agent = 'Anonymous';
+			$country    = 'Anonymous';
+			$browser    = 'Anonymous';
+			$device     = 'Anonymous';
+			$platform   = 'Anonymous';
 		} elseif ( 'anonymise_ip' === $anonymise ) {
 			$ip_address = 'Anonymous';
 		}

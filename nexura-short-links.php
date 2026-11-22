@@ -3,7 +3,7 @@
  * Plugin Name:       Nexura Short Links – URL Shortener, Redirects, QR Codes & Link Analytics
  * Plugin URI:        https://wordpress.org/plugins/nexura-short-links/
  * Description:       100% Free URL Shortener & Link Management. Create short links, custom domains, QR codes, UTM parameters, and track advanced analytics.
- * Version:           1.0.0
+ * Version:           1.0.1
  * Author:            Nexura Security
  * Author URI:        https://nexurasecurity.com/
  * License:           GPLv2 or later
@@ -15,7 +15,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit; // Exit if accessed directly.
 }
 // Define Plugin Constants
-define( 'NEXURA_SHORT_LINKS_VERSION', '1.0.0' );
+define( 'NEXURA_SHORT_LINKS_VERSION', '1.0.1' );
 define( 'NEXURA_SHORT_LINKS_FILE', __FILE__ );
 define( 'NEXURA_SHORT_LINKS_DIR', plugin_dir_path( __FILE__ ) );
 define( 'NEXURA_SHORT_LINKS_URL', plugin_dir_url( __FILE__ ) );
@@ -53,8 +53,9 @@ final class Nexura_Short_Links {
 		if ( is_admin() ) {
 			require_once NEXURA_SHORT_LINKS_DIR . 'includes/Admin/class-admin-menu.php';
 			require_once NEXURA_SHORT_LINKS_DIR . 'includes/Admin/class-auto-generator.php';
-			require_once NEXURA_SHORT_LINKS_DIR . 'includes/Admin/class-email-digest.php';
 		}
+		// Email Digest (must also load on WP-Cron, where is_admin() is false)
+		require_once NEXURA_SHORT_LINKS_DIR . 'includes/Admin/class-email-digest.php';
 		// Frontend (Redirection Engine & Shortcodes)
 		require_once NEXURA_SHORT_LINKS_DIR . 'includes/Frontend/class-redirect-engine.php';
 		require_once NEXURA_SHORT_LINKS_DIR . 'includes/Frontend/class-shortcodes.php';
@@ -66,13 +67,24 @@ final class Nexura_Short_Links {
 	 */
 	private function init_hooks() {
 		register_activation_hook( __FILE__, array( $this, 'activate' ) );
-		add_action( 'admin_init', array( 'Nexura_Short_Links_DB_Schema', 'install' ) ); // Temporary for schema update
+		add_action( 'admin_init', array( $this, 'maybe_upgrade' ) );
+	}
+	/**
+	 * Run database schema upgrade only when the plugin version changes.
+	 */
+	public function maybe_upgrade() {
+		$installed_version = get_option( 'nexura_db_version', '0' );
+		if ( version_compare( $installed_version, NEXURA_SHORT_LINKS_VERSION, '<' ) ) {
+			Nexura_Short_Links_DB_Schema::install();
+			update_option( 'nexura_db_version', NEXURA_SHORT_LINKS_VERSION );
+		}
 	}
 	/**
 	 * Plugin activation hook.
 	 */
 	public function activate() {
 		Nexura_Short_Links_DB_Schema::install();
+		update_option( 'nexura_db_version', NEXURA_SHORT_LINKS_VERSION );
 	}
 }
 /**

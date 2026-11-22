@@ -4,7 +4,7 @@ Donate link: https://nexurasecurity.com/
 Tags: url shortener, link management, qr code, redirect manager, link analytics
 Requires at least: 5.6
 Tested up to: 7.1
-Stable tag: 1.0.0
+Stable tag: 1.0.1
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -108,6 +108,13 @@ This plugin connects to ip-api.com to determine the visitor's country for Traffi
 
  
 == Changelog ==
+
+= 1.0.1 =
+* Fix: Allow external destination URLs in 301/302/307 redirects (`wp_redirect` instead of `wp_safe_redirect`).
+* Fix: Load Email Digest on WP-Cron and fix `created_at` SQL column + timezone display.
+* Fix: Wire up Auto-Generator for Posts/Pages, `unique_clicks` tracking, Reset Stats, Bulk Delete, and Display options.
+* Fix: Add Meta-Refresh option to Add/Edit link forms, enforce role-based capability checks, prevent duplicate slugs, and run DB upgrades only on version change.
+* New: Added offline local JS QR Code generator modal with high-resolution PNG download for every short link.
 
 = 1.0.0 =
 * Initial Release: Core engine for URL shortening, redirection, QR codes, click analytics, group management, CSV import/export, retargeting pixels, UTM builder, traffic routing, password protection, expiring links, role-based access control, IP blacklisting, and bot filtering.

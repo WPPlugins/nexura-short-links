@@ -181,7 +181,7 @@ class Nexura_Short_Links_Email_Digest {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$total_clicks = (int) $wpdb->get_var(
 			$wpdb->prepare(
-				"SELECT COUNT(*) FROM {$wpdb->prefix}nexura_clicks WHERE clicked_at >= %s",
+				"SELECT COUNT(*) FROM {$wpdb->prefix}nexura_clicks WHERE created_at >= %s",
 				$since
 			)
 		);
@@ -189,7 +189,7 @@ class Nexura_Short_Links_Email_Digest {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$unique_clicks = (int) $wpdb->get_var(
 			$wpdb->prepare(
-				"SELECT COUNT(DISTINCT ip_address) FROM {$wpdb->prefix}nexura_clicks WHERE clicked_at >= %s AND ip_address != 'Anonymous'",
+				"SELECT COUNT(DISTINCT ip_address) FROM {$wpdb->prefix}nexura_clicks WHERE created_at >= %s AND ip_address != 'Anonymous'",
 				$since
 			)
 		);
@@ -200,7 +200,7 @@ class Nexura_Short_Links_Email_Digest {
 				"SELECT l.slug, l.title, l.target_url, COUNT(c.id) AS click_count
 				FROM {$wpdb->prefix}nexura_clicks c
 				INNER JOIN {$wpdb->prefix}nexura_links l ON c.link_id = l.id
-				WHERE c.clicked_at >= %s
+				WHERE c.created_at >= %s
 				GROUP BY c.link_id
 				ORDER BY click_count DESC
 				LIMIT 5",
@@ -213,7 +213,7 @@ class Nexura_Short_Links_Email_Digest {
 			$wpdb->prepare(
 				"SELECT referrer, COUNT(*) AS cnt
 				FROM {$wpdb->prefix}nexura_clicks
-				WHERE clicked_at >= %s AND referrer != '' AND referrer != 'Anonymous'
+				WHERE created_at >= %s AND referrer != '' AND referrer != 'Anonymous'
 				GROUP BY referrer
 				ORDER BY cnt DESC
 				LIMIT 5",
@@ -226,7 +226,7 @@ class Nexura_Short_Links_Email_Digest {
 			$wpdb->prepare(
 				"SELECT device, COUNT(*) AS cnt
 				FROM {$wpdb->prefix}nexura_clicks
-				WHERE clicked_at >= %s
+				WHERE created_at >= %s
 				GROUP BY device
 				ORDER BY cnt DESC",
 				$since
