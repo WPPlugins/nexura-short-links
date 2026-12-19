@@ -19,7 +19,7 @@ class Nexura_Short_Links_DB_Schema {
 		$sql_groups = "CREATE TABLE $table_groups (
 			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
 			name varchar(255) NOT NULL,
-			description text DEFAULT '' NOT NULL,
+			description text NOT NULL,
 			created_at datetime DEFAULT CURRENT_TIMESTAMP NOT NULL,
 			PRIMARY KEY  (id)
 		) $charset_collate;";
@@ -36,9 +36,9 @@ class Nexura_Short_Links_DB_Schema {
 			is_nofollow tinyint(1) DEFAULT 0 NOT NULL,
 			is_sponsored tinyint(1) DEFAULT 0 NOT NULL,
 			is_tracking tinyint(1) DEFAULT 1 NOT NULL,
-			forward_params tinyint(1) DEFAULT 1 NOT NULL,
+			forward_params tinyint(1) DEFAULT 0 NOT NULL,
 			password varchar(255) DEFAULT '' NOT NULL,
-			notes text DEFAULT '' NOT NULL,
+			notes text NOT NULL,
 			group_id bigint(20) unsigned DEFAULT 0 NOT NULL,
 			user_id bigint(20) unsigned DEFAULT 0 NOT NULL,
 			expire_at datetime DEFAULT NULL,

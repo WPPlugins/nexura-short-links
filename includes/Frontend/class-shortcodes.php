@@ -81,44 +81,29 @@ class Nexura_Short_Links_Shortcodes {
 	 * @return string
 	 */
 	private function get_post_short_link_html( $post_id, $settings ) {
-		global $wpdb;
 		$link_id = (int) get_post_meta( $post_id, '_nexura_short_link_id', true );
-		$slug    = '';
-		if ( $link_id > 0 ) {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$slug = $wpdb->get_var( $wpdb->prepare( "SELECT slug FROM {$wpdb->prefix}nexura_links WHERE id = %d AND status = 'active' LIMIT 1", $link_id ) );
+		$link    = $link_id ? $this->get_link( $link_id ) : null;
+		// Only create a link when none exists: a link that was switched off must stay off.
+		if ( ! $link && ! empty( $settings['auto_create_short_link'] ) && 'publish' === get_post_status( $post_id ) ) {
+			$link = $this->get_link( Nexura_Short_Links_Helpers::create_post_link( get_post( $post_id ) ) );
 		}
-		if ( empty( $slug ) && ! empty( $settings['auto_create_short_link'] ) && 'publish' === get_post_status( $post_id ) ) {
-			$length = isset( $settings['slug_length'] ) ? max( 4, absint( $settings['slug_length'] ) ) : 6;
-			$prefix = isset( $settings['link_prefix'] ) ? trim( sanitize_text_field( $settings['link_prefix'] ), '/' ) : '';
-			do {
-				$rand = wp_generate_password( $length, false, false );
-				$slug = $prefix ? $prefix . '/' . $rand : $rand;
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-				$exists = $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$wpdb->prefix}nexura_links WHERE slug = %s LIMIT 1", $slug ) );
-			} while ( $exists );
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-			$wpdb->insert(
-				$wpdb->prefix . 'nexura_links',
-				array(
-					'slug'       => $slug,
-					'target_url' => get_permalink( $post_id ),
-					'title'      => get_the_title( $post_id ),
-					'type'       => isset( $settings['default_type'] ) ? $settings['default_type'] : '307',
-					'user_id'    => (int) get_post_field( 'post_author', $post_id ),
-					'created_at' => current_time( 'mysql' ),
-				),
-				array( '%s', '%s', '%s', '%s', '%d', '%s' )
-			);
-			if ( $wpdb->insert_id ) {
-				update_post_meta( $post_id, '_nexura_short_link_id', $wpdb->insert_id );
-			}
-		}
-		if ( empty( $slug ) ) {
+		if ( ! $link || 'active' !== $link->status ) {
 			return '';
 		}
-		$short_url = home_url( '/' . $slug );
-		return '<div class="nexura-post-short-link" style="margin:12px 0;padding:10px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-size:14px;"><strong>' . esc_html__( 'Short Link:', 'nexura-short-links' ) . '</strong> <a href="' . esc_url( $short_url ) . '" target="_blank" rel="noopener noreferrer">' . esc_html( $short_url ) . '</a></div>';
+		$short_url = Nexura_Short_Links_Helpers::get_short_url( $link->slug, $link->custom_domain );
+		$rel       = 'noopener noreferrer' . ( $link->is_nofollow ? ' nofollow' : '' ) . ( $link->is_sponsored ? ' sponsored' : '' );
+		return '<div class="nexura-post-short-link" style="margin:12px 0;padding:10px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-size:14px;"><strong>' . esc_html__( 'Short Link:', 'nexura-short-links' ) . '</strong> <a href="' . esc_url( $short_url ) . '" target="_blank" rel="' . esc_attr( $rel ) . '">' . esc_html( $short_url ) . '</a></div>';
+	}
+	/**
+	 * Fetch a link row.
+	 *
+	 * @param int $link_id Link ID.
+	 * @return object|null
+	 */
+	private function get_link( $link_id ) {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		return $wpdb->get_row( $wpdb->prepare( "SELECT slug, custom_domain, status, is_nofollow, is_sponsored FROM {$wpdb->prefix}nexura_links WHERE id = %d", $link_id ) );
 	}
 	/**
 	 * Render the shorten link form on frontend.
@@ -150,13 +135,13 @@ class Nexura_Short_Links_Shortcodes {
 				<input type="hidden" name="nexura_frontend_action" value="add_link">
 				
 				<div style="margin-bottom: 15px;">
-					<input type="url" name="target_url" required placeholder="Paste your long URL here..." style="width: 100%; padding: 12px 15px; border: 2px solid #cbd5e1; border-radius: 8px; font-size: 16px;">
+					<input type="url" name="target_url" required placeholder="<?php esc_attr_e( 'Paste your long URL here...', 'nexura-short-links' ); ?>" style="width: 100%; padding: 12px 15px; border: 2px solid #cbd5e1; border-radius: 8px; font-size: 16px;">
 				</div>
 				
 				<?php
  if ( is_user_logged_in() ) : ?>
 					<div style="margin-bottom: 15px;">
-						<input type="text" name="slug" placeholder="Custom Alias (Optional)" style="width: 100%; padding: 12px 15px; border: 2px solid #cbd5e1; border-radius: 8px; font-size: 16px;">
+						<input type="text" name="slug" placeholder="<?php esc_attr_e( 'Custom Alias (Optional)', 'nexura-short-links' ); ?>" style="width: 100%; padding: 12px 15px; border: 2px solid #cbd5e1; border-radius: 8px; font-size: 16px;">
 						<small style="color: #64748b;"><?php
  esc_html_e( 'Only logged in users can use custom aliases.', 'nexura-short-links' ); ?></small>
 					</div>
@@ -195,27 +180,15 @@ class Nexura_Short_Links_Shortcodes {
 			return;
 		}
 		global $wpdb;
-		$target_url = isset( $_POST['target_url'] ) ? esc_url_raw( wp_unslash( $_POST['target_url'] ) ) : '';
-		$slug       = ( is_user_logged_in() && isset( $_POST['slug'] ) ) ? sanitize_title( wp_unslash( $_POST['slug'] ) ) : '';
+		$target_url = isset( $_POST['target_url'] ) ? esc_url_raw( wp_unslash( $_POST['target_url'] ), array( 'http', 'https' ) ) : '';
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized by sanitize_slug().
+		$slug       = ( is_user_logged_in() && isset( $_POST['slug'] ) ) ? Nexura_Short_Links_Helpers::sanitize_slug( wp_unslash( $_POST['slug'] ) ) : '';
 		if ( empty( $target_url ) ) {
 			return;
 		}
-		if ( empty( $slug ) ) {
-			do {
-				$slug = wp_generate_password( 6, false, false );
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-				$exists = $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$wpdb->prefix}nexura_links WHERE slug = %s LIMIT 1", $slug ) );
-			} while ( $exists );
-		} else {
-			$base_slug = $slug;
-			$suffix    = 1;
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			while ( $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$wpdb->prefix}nexura_links WHERE slug = %s LIMIT 1", $slug ) ) ) {
-				$slug = $base_slug . '-' . $suffix;
-				++$suffix;
-			}
-		}
-		$user_id = is_user_logged_in() ? get_current_user_id() : 0;
+		$slug    = Nexura_Short_Links_Helpers::unique_slug( $slug );
+		$user_id  = get_current_user_id();
+		$settings = get_option( 'nexura_settings', array() );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 		$wpdb->insert(
 			$wpdb->prefix . 'nexura_links',
@@ -223,16 +196,22 @@ class Nexura_Short_Links_Shortcodes {
 				'slug'       => $slug,
 				'target_url' => $target_url,
 				'title'      => '',
-				'type'       => '301',
+				'type'       => Nexura_Short_Links_Helpers::sanitize_type( isset( $settings['default_type'] ) ? $settings['default_type'] : '307' ),
+				'notes'      => '',
 				'user_id'    => $user_id,
+				'created_at' => current_time( 'mysql' ),
 			),
-			array( '%s', '%s', '%s', '%s', '%d' )
+			array( '%s', '%s', '%s', '%s', '%s', '%d', '%s' )
 		);
-		$referer      = wp_get_referer();
+		if ( ! $wpdb->insert_id ) {
+			return;
+		}
+		// wp_get_referer() returns false here because the form posts to its own page.
+		$referer      = wp_get_raw_referer();
 		$redirect_url = add_query_arg(
 			array(
 				'nexura_success' => '1',
-				'link'           => $slug,
+				'link'           => rawurlencode( $slug ),
 			),
 			$referer ? $referer : home_url( '/' )
 		);
@@ -278,9 +257,9 @@ class Nexura_Short_Links_Shortcodes {
 							<tr style="border-bottom: 1px solid #e2e8f0;">
 								<td style="padding: 10px;">
 									<a href="<?php
- echo esc_url( home_url( '/' . $link->slug ) ); ?>" target="_blank">
+ echo esc_url( Nexura_Short_Links_Helpers::get_short_url( $link->slug, $link->custom_domain ) ); ?>" target="_blank">
 										<?php
- echo esc_html( $link->slug ); ?>
+ echo esc_html( rawurldecode( $link->slug ) ); ?>
 									</a>
 								</td>
 								<td style="padding: 10px;"><?php

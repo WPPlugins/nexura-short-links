@@ -19,19 +19,21 @@ class Nexura_Short_Links_Redirect_Engine {
 		if ( is_admin() ) {
 			return;
 		}
-		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
-		$parsed_url  = wp_parse_url( $request_uri );
-		$home_path    = wp_parse_url( home_url(), PHP_URL_PATH );
-		$request_path = wp_parse_url( $request_uri, PHP_URL_PATH );
-		if ( $home_path && strpos( $request_path, $home_path ) === 0 ) {
+		// Percent-encoded characters must survive (non-Latin slugs, forwarded parameters), so sanitize_text_field() cannot be used here.
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only used in prepared queries and in URLs that are escaped on output.
+		$request_uri  = isset( $_SERVER['REQUEST_URI'] ) ? (string) wp_unslash( $_SERVER['REQUEST_URI'] ) : '';
+		$uri_parts    = explode( '?', $request_uri, 2 );
+		$request_path = trim( $uri_parts[0], '/' );
+		$query_string = isset( $uri_parts[1] ) ? $uri_parts[1] : '';
+		$home_path    = trim( (string) wp_parse_url( home_url(), PHP_URL_PATH ), '/' );
+		if ( '' !== $home_path && 0 === strpos( $request_path . '/', $home_path . '/' ) ) {
 			$request_path = substr( $request_path, strlen( $home_path ) );
 		}
-		$slug = trim( $request_path, '/' );
-		if ( empty( $slug ) ) {
+		$slug = trim( (string) $request_path, '/' );
+		if ( '' === $slug ) {
 			return;
 		}
 		global $wpdb;
-		$table_name = $wpdb->prefix . 'nexura_links';
 		$host = isset( $_SERVER['HTTP_HOST'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ) ) : '';
 		// Query for the slug and custom domain
 		// First try exact match on custom domain, then fallback to empty custom domain
@@ -41,8 +43,13 @@ class Nexura_Short_Links_Redirect_Engine {
 			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$link = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$wpdb->prefix}nexura_links WHERE slug = %s AND (custom_domain = '' OR custom_domain IS NULL) AND status = 'active' LIMIT 1", $slug ) );
 		}
+		if ( ! $link ) {
+			return; // No active link found, let WordPress handle the 404 or routing normally
+		}
 		$settings   = get_option( 'nexura_settings', array() );
 		$ip_address = $this->get_request_ip( $settings );
+		// Keep browsers and proxies from caching the response; a cached redirect would bypass tracking, routing and expiry.
+		nocache_headers();
 		// Check Blocked IPs
 		$blocked_ips_str = isset( $settings['blocked_ips'] ) ? $settings['blocked_ips'] : '';
 		if ( ! empty( $blocked_ips_str ) ) {
@@ -53,9 +60,6 @@ class Nexura_Short_Links_Redirect_Engine {
 				wp_die( esc_html__( 'Access Denied', 'nexura-short-links' ), esc_html__( 'Access Denied', 'nexura-short-links' ), array( 'response' => 403 ) );
 			}
 		}
-		if ( ! $link ) {
-			return; // No active link found, let WordPress handle the 404 or routing normally
-		}
 		// Check Expiration
 		if ( ! empty( $link->expire_at ) && current_time( 'Y-m-d H:i:s' ) > $link->expire_at ) {
 			wp_die( esc_html__( 'This link has expired.', 'nexura-short-links' ), esc_html__( 'Link Expired', 'nexura-short-links' ), array( 'response' => 410 ) );
@@ -63,7 +67,7 @@ class Nexura_Short_Links_Redirect_Engine {
 		// Check Password Protection
 		if ( ! empty( $link->password ) ) {
 			// phpcs:ignore WordPress.Security.NonceVerification.Missing
-			if ( isset( $_POST['nexura_password'] ) && sanitize_text_field( wp_unslash( $_POST['nexura_password'] ) ) === $link->password ) {
+			if ( isset( $_POST['nexura_password'] ) && hash_equals( $link->password, sanitize_text_field( wp_unslash( $_POST['nexura_password'] ) ) ) ) {
 				// Password correct, proceed
 			} else {
 				$this->render_password_form( $link );
@@ -76,22 +80,22 @@ class Nexura_Short_Links_Redirect_Engine {
 		// -------------------------------------------------------
 		$user_agent = isset( $_SERVER['HTTP_USER_AGENT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) : '';
 
-		// Bot detection — skip routing & logging entirely for bots.
-		if ( preg_match( '/bot|crawl|slurp|spider|mediapartners/i', $user_agent ) ) {
-			// Still perform the redirect, just don't log.
-			$this->do_redirect( $link, $parsed_url, $settings );
-			return;
+		// Bots, link-preview fetchers and HEAD requests are redirected, but never routed or logged.
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
+		$is_head = isset( $_SERVER['REQUEST_METHOD'] ) && 'HEAD' === $_SERVER['REQUEST_METHOD'];
+		if ( $is_head || preg_match( '/(?<!cu)bot|crawl|slurp|spider|mediapartners|facebookexternalhit|meta-externalagent|whatsapp\/|embedly|lighthouse|headlesschrome|^curl\/|^wget\/|python-requests/i', $user_agent ) ) {
+			$this->do_redirect( $link, $link->target_url, $query_string, $settings );
 		}
 
-		// Device detection.
+		// Device detection. Tablets first: iPads also send "Mobile", and Android tablets are Android without "Mobile".
 		$device = 'Desktop';
-		if ( preg_match( '/(Mobile|Android|iPhone|iPod|BlackBerry|Windows Phone)/i', $user_agent ) ) {
-			$device = 'Mobile';
-		} elseif ( preg_match( '/(Tablet|iPad|Playbook)/i', $user_agent ) ) {
+		if ( preg_match( '/Tablet|iPad|Playbook|Kindle|Silk(?!.*Mobile)|Android(?!.*Mobile)/i', $user_agent ) ) {
 			$device = 'Tablet';
+		} elseif ( preg_match( '/Mobile|Android|iPhone|iPod|BlackBerry|Windows Phone/i', $user_agent ) ) {
+			$device = 'Mobile';
 		}
 
-		// Country detection — skip external geo API if anonymise_all is active and no country routing rule exists.
+		// Country detection — the external geo API is only needed for a country rule or for non-anonymous analytics.
 		$anonymise          = isset( $settings['anonymise_clicks'] ) ? $settings['anonymise_clicks'] : 'do_not_anonymise';
 		$needs_country_rule = false;
 		if ( ! empty( $link->routing_rules ) ) {
@@ -105,9 +109,8 @@ class Nexura_Short_Links_Redirect_Engine {
 				}
 			}
 		}
-		if ( 'anonymise_all' === $anonymise && ! $needs_country_rule ) {
-			$country = 'Anonymous';
-		} else {
+		$country = 'Unknown';
+		if ( $needs_country_rule || ( $link->is_tracking && 'anonymise_all' !== $anonymise ) ) {
 			$country = $this->get_visitor_country( $ip_address );
 		}
 
@@ -132,60 +135,43 @@ class Nexura_Short_Links_Redirect_Engine {
 				}
 			}
 		}
-		// Forward URL parameters if enabled
-		if ( $link->forward_params && ! empty( $parsed_url['query'] ) ) {
-			$separator   = ( wp_parse_url( $target_url, PHP_URL_QUERY ) == null ) ? '?' : '&';
-			$target_url .= $separator . $parsed_url['query'];
-		}
-		// UTM Presets
-		$utms = array();
-		if ( ! empty( $link->utm_source ) ) {
-			$utms['utm_source'] = $link->utm_source;
-		}
-		if ( ! empty( $link->utm_medium ) ) {
-			$utms['utm_medium'] = $link->utm_medium;
-		}
-		if ( ! empty( $link->utm_campaign ) ) {
-			$utms['utm_campaign'] = $link->utm_campaign;
-		}
-		if ( ! empty( $link->utm_term ) ) {
-			$utms['utm_term'] = $link->utm_term;
-		}
-		if ( ! empty( $link->utm_content ) ) {
-			$utms['utm_content'] = $link->utm_content;
-		}
-		if ( ! empty( $utms ) ) {
-			$separator   = ( wp_parse_url( $target_url, PHP_URL_QUERY ) == null ) ? '?' : '&';
-			$target_url .= $separator . http_build_query( $utms );
-		}
-		if ( 'cloak' === $link->type ) {
-			$this->render_cloak_page( $target_url, $link->title, $link->is_nofollow, $settings );
-			exit;
-		} elseif ( 'meta' === $link->type ) {
-			$this->render_meta_page( $target_url, $link->title, $link->is_nofollow, $settings );
-			exit;
-		}
-		$status_code = in_array( $link->type, array( '301', '302', '307' ), true ) ? (int) $link->type : 307;
-		if ( $link->is_nofollow ) {
-			header( 'X-Robots-Tag: noindex, nofollow', true );
-		}
-		// phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect -- Short links intentionally redirect to external destinations.
-		wp_redirect( $target_url, $status_code );
-		exit;
+		$this->do_redirect( $link, $target_url, $query_string, $settings );
 	}
 	/**
-	 * Helper: perform the plain redirect for bots (no logging/routing).
+	 * Append a query string to a URL, keeping an existing query and fragment intact.
 	 *
-	 * @param object $link        Link row object.
-	 * @param array  $parsed_url  Parsed request URL.
-	 * @param array  $settings    Plugin settings.
+	 * @param string $url   URL.
+	 * @param string $query Query string without the leading "?".
+	 * @return string
 	 */
-	private function do_redirect( $link, $parsed_url, $settings ) {
-		$target_url = $link->target_url;
-		if ( $link->forward_params && ! empty( $parsed_url['query'] ) ) {
-			$separator   = ( wp_parse_url( $target_url, PHP_URL_QUERY ) == null ) ? '?' : '&';
-			$target_url .= $separator . $parsed_url['query'];
+	private function append_query( $url, $query ) {
+		if ( '' === $query ) {
+			return $url;
 		}
+		$parts    = explode( '#', $url, 2 );
+		$fragment = isset( $parts[1] ) ? '#' . $parts[1] : '';
+		$base     = rtrim( $parts[0], '?&' );
+		return $base . ( false === strpos( $base, '?' ) ? '?' : '&' ) . $query . $fragment;
+	}
+	/**
+	 * Add forwarded and UTM parameters, send the visitor to the destination and stop.
+	 *
+	 * @param object $link         Link row object.
+	 * @param string $target_url   Destination URL.
+	 * @param string $query_string Raw query string of the request.
+	 * @param array  $settings     Plugin settings.
+	 */
+	private function do_redirect( $link, $target_url, $query_string, $settings ) {
+		if ( $link->forward_params ) {
+			$target_url = $this->append_query( $target_url, $query_string );
+		}
+		$utms = array();
+		foreach ( array( 'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content' ) as $utm_key ) {
+			if ( ! empty( $link->$utm_key ) ) {
+				$utms[ $utm_key ] = $link->$utm_key;
+			}
+		}
+		$target_url = $this->append_query( $target_url, http_build_query( $utms, '', '&' ) );
 		if ( 'cloak' === $link->type ) {
 			$this->render_cloak_page( $target_url, $link->title, $link->is_nofollow, $settings );
 			exit;
@@ -194,6 +180,11 @@ class Nexura_Short_Links_Redirect_Engine {
 			exit;
 		}
 		$status_code = in_array( $link->type, array( '301', '302', '307' ), true ) ? (int) $link->type : 307;
+		// After the password form, 303 makes the browser switch to GET. A 307 would re-send the password to the destination.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing
+		if ( isset( $_POST['nexura_password'] ) ) {
+			$status_code = 303;
+		}
 		if ( $link->is_nofollow ) {
 			header( 'X-Robots-Tag: noindex, nofollow', true );
 		}
@@ -256,8 +247,8 @@ class Nexura_Short_Links_Redirect_Engine {
 				$country = strtoupper( $body['countryCode'] );
 			}
 		}
-		// Cache for 24 hours — IP country rarely changes.
-		set_transient( $transient_key, $country, DAY_IN_SECONDS );
+		// Cache for 24 hours — IP country rarely changes. Failed lookups are retried after an hour.
+		set_transient( $transient_key, $country, 'Unknown' === $country ? HOUR_IN_SECONDS : DAY_IN_SECONDS );
 		return $country;
 	}
 	/**
@@ -280,12 +271,14 @@ class Nexura_Short_Links_Redirect_Engine {
 	private function render_password_form( $link ) {
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing
 		$error = isset( $_POST['nexura_password'] ) ? '<p style="color:red; margin-bottom: 15px;">' . esc_html__( 'Incorrect password.', 'nexura-short-links' ) . '</p>' : '';
-		$title = $link->title ? esc_html( $link->title ) : esc_html__( 'Protected Link', 'nexura-short-links' );
+		$title = $link->title ? $link->title : __( 'Protected Link', 'nexura-short-links' );
 		status_header( 200 );
 		?>
 		<!DOCTYPE html>
-		<html style="height: 100%;">
+		<html <?php language_attributes(); ?> style="height: 100%;">
 		<head>
+			<meta charset="<?php bloginfo( 'charset' ); ?>">
+			<meta name="robots" content="noindex, nofollow">
 			<title><?php echo esc_html( $title ); ?></title>
 			<meta name="viewport" content="width=device-width, initial-scale=1">
 		</head>
@@ -307,12 +300,13 @@ class Nexura_Short_Links_Redirect_Engine {
 	 * Render Cloak Page (Iframe).
 	 */
 	private function render_cloak_page( $target_url, $title, $is_nofollow, $settings ) {
-		$title = $title ? esc_html( $title ) : esc_html__( 'Loading...', 'nexura-short-links' );
+		$title = $title ? $title : __( 'Loading...', 'nexura-short-links' );
 		status_header( 200 );
 		?>
 		<!DOCTYPE html>
-		<html>
+		<html <?php language_attributes(); ?>>
 		<head>
+			<meta charset="<?php bloginfo( 'charset' ); ?>">
 			<title><?php echo esc_html( $title ); ?></title>
 			<meta name="viewport" content="width=device-width, initial-scale=1">
 			<?php if ( $is_nofollow ) : ?>
@@ -330,21 +324,24 @@ class Nexura_Short_Links_Redirect_Engine {
 	 * Render Meta Refresh Page.
 	 */
 	private function render_meta_page( $target_url, $title, $is_nofollow, $settings ) {
-		$title = $title ? esc_html( $title ) : esc_html__( 'Redirecting...', 'nexura-short-links' );
+		$title = $title ? $title : __( 'Redirecting...', 'nexura-short-links' );
+		// Give the tracking pixels a moment to fire before leaving the page.
+		$delay = empty( $settings['fb_pixel'] ) && empty( $settings['ga_id'] ) ? 0 : 1;
 		status_header( 200 );
 		?>
 		<!DOCTYPE html>
-		<html>
+		<html <?php language_attributes(); ?>>
 		<head>
+			<meta charset="<?php bloginfo( 'charset' ); ?>">
 			<title><?php echo esc_html( $title ); ?></title>
-			<meta http-equiv="refresh" content="0;url=<?php echo esc_attr( $target_url ); ?>">
+			<meta http-equiv="refresh" content="<?php echo esc_attr( $delay ); ?>;url=<?php echo esc_url( $target_url ); ?>">
 			<?php if ( $is_nofollow ) : ?>
 				<meta name="robots" content="noindex, nofollow">
 			<?php endif; ?>
 			<?php $this->render_tracking_pixels( $settings ); ?>
 		</head>
 		<body>
-			<p>If you are not redirected automatically, follow this <a href="<?php echo esc_url( $target_url ); ?>">link</a>.</p>
+			<p><?php esc_html_e( 'If you are not redirected automatically, follow this link:', 'nexura-short-links' ); ?> <a href="<?php echo esc_url( $target_url ); ?>"><?php echo esc_html( $target_url ); ?></a></p>
 		</body>
 		</html>
 		<?php
@@ -354,7 +351,7 @@ class Nexura_Short_Links_Redirect_Engine {
 	 */
 	private function render_tracking_pixels( $settings ) {
 		if ( ! empty( $settings['fb_pixel'] ) ) {
-			$fb_id = esc_js( $settings['fb_pixel'] );
+			$fb_id = $settings['fb_pixel'];
 			?>
 			<!-- Meta Pixel Code -->
 			<?php echo '<scr' . 'ipt>'; ?>
@@ -374,7 +371,7 @@ class Nexura_Short_Links_Redirect_Engine {
 			<?php
 		}
 		if ( ! empty( $settings['ga_id'] ) ) {
-			$ga_id = esc_js( $settings['ga_id'] );
+			$ga_id = $settings['ga_id'];
 			?>
 			<!-- Google Analytics -->
 			<?php echo '<scr' . 'ipt async src="https://www.googletagmanager.com/gtag/js?id=' . esc_attr( $ga_id ) . '"></scr' . 'ipt>'; ?>
@@ -449,45 +446,46 @@ class Nexura_Short_Links_Redirect_Engine {
 			$wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->prefix}nexura_links SET clicks = clicks + 1 WHERE id = %d", $link->id ) );
 		}
 		// Insert click log
-		$referrer = isset( $_SERVER['HTTP_REFERER'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_REFERER'] ) ) : '';
+		$referrer = isset( $_SERVER['HTTP_REFERER'] ) ? esc_url_raw( wp_unslash( $_SERVER['HTTP_REFERER'] ), array_merge( wp_allowed_protocols(), array( 'android-app' ) ) ) : '';
 		$host     = isset( $_SERVER['HTTP_HOST'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ) ) : '';
-		$uri      = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
+		$uri      = isset( $_SERVER['REQUEST_URI'] ) ? esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
 		// Parse browser & platform from user agent.
 		// Order matters: more specific strings must be checked before generic ones.
 		$browser  = 'Unknown';
 		$platform = 'Unknown';
 		if ( preg_match( '/MSIE|Trident/i', $user_agent ) ) {
 			$browser = 'Internet Explorer';
-		} elseif ( preg_match( '/Edg\//i', $user_agent ) ) {
+		} elseif ( preg_match( '/Edg(A|iOS)?\//i', $user_agent ) ) {
 			// Modern Chromium-based Edge sends "Edg/" (no trailing 'e').
 			$browser = 'Edge';
 		} elseif ( preg_match( '/Edge/i', $user_agent ) ) {
 			// Legacy EdgeHTML.
 			$browser = 'Edge';
-		} elseif ( preg_match( '/OPR\//i', $user_agent ) ) {
+		} elseif ( preg_match( '/OPR\/|OPiOS/i', $user_agent ) ) {
 			// Modern Opera (Chromium-based) sends "OPR/".
 			$browser = 'Opera';
 		} elseif ( preg_match( '/Opera/i', $user_agent ) ) {
 			$browser = 'Opera';
-		} elseif ( preg_match( '/Firefox/i', $user_agent ) ) {
+		} elseif ( preg_match( '/Firefox|FxiOS/i', $user_agent ) ) {
 			$browser = 'Firefox';
-		} elseif ( preg_match( '/Chrome/i', $user_agent ) ) {
+		} elseif ( preg_match( '/Chrome|CriOS/i', $user_agent ) ) {
 			// Must come after Edge and Opera checks.
 			$browser = 'Chrome';
 		} elseif ( preg_match( '/Safari/i', $user_agent ) ) {
 			// Must come after Chrome check.
 			$browser = 'Safari';
 		}
+		// iOS sends "like Mac OS X" and Android sends "Linux", so both must be checked before the desktop systems.
 		if ( preg_match( '/windows|win32/i', $user_agent ) ) {
 			$platform = 'Windows';
+		} elseif ( preg_match( '/iphone|ipad|ipod/i', $user_agent ) ) {
+			$platform = 'iOS';
+		} elseif ( preg_match( '/android/i', $user_agent ) ) {
+			$platform = 'Android';
 		} elseif ( preg_match( '/macintosh|mac os x/i', $user_agent ) ) {
 			$platform = 'Mac';
 		} elseif ( preg_match( '/linux/i', $user_agent ) ) {
 			$platform = 'Linux';
-		} elseif ( preg_match( '/android/i', $user_agent ) ) {
-			$platform = 'Android';
-		} elseif ( preg_match( '/iphone|ipad|ipod/i', $user_agent ) ) {
-			$platform = 'iOS';
 		}
 		// Apply IP / Personal Data Anonymisation
 		if ( 'anonymise_all' === $anonymise ) {
@@ -516,6 +514,8 @@ class Nexura_Short_Links_Redirect_Engine {
 				'referrer'   => $referrer,
 				'user_agent' => $user_agent,
 				'is_bot'     => 0,
+				// Always UTC, whatever timezone the database server uses.
+				'created_at' => current_time( 'mysql', true ),
 			),
 			array(
 				'%d',
@@ -529,6 +529,7 @@ class Nexura_Short_Links_Redirect_Engine {
 				'%s',
 				'%s',
 				'%d',
+				'%s',
 			)
 		);
 	}

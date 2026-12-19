@@ -24,6 +24,7 @@ class Nexura_Short_Links_Email_Digest {
 	}
 	/**
 	 * Register weekly/monthly cron intervals if not present.
+	 * Labels are not translated because this filter can run before `init`.
 	 *
 	 * @param array $schedules Existing WP cron schedules.
 	 * @return array
@@ -32,13 +33,13 @@ class Nexura_Short_Links_Email_Digest {
 		if ( ! isset( $schedules['weekly'] ) ) {
 			$schedules['weekly'] = array(
 				'interval' => WEEK_IN_SECONDS,
-				'display'  => __( 'Once Weekly', 'nexura-short-links' ),
+				'display'  => 'Once Weekly',
 			);
 		}
 		if ( ! isset( $schedules['monthly'] ) ) {
 			$schedules['monthly'] = array(
 				'interval' => 30 * DAY_IN_SECONDS,
-				'display'  => __( 'Once Monthly', 'nexura-short-links' ),
+				'display'  => 'Once Monthly',
 			);
 		}
 		return $schedules;
@@ -112,9 +113,8 @@ class Nexura_Short_Links_Email_Digest {
 	 * Remove any scheduled cron event.
 	 */
 	private function clear_cron() {
-		$timestamp = wp_next_scheduled( self::CRON_HOOK );
-		if ( $timestamp ) {
-			wp_unschedule_event( $timestamp, self::CRON_HOOK );
+		if ( wp_next_scheduled( self::CRON_HOOK ) ) {
+			wp_clear_scheduled_hook( self::CRON_HOOK );
 		}
 	}
 	/**
@@ -149,7 +149,7 @@ class Nexura_Short_Links_Email_Digest {
 			return;
 		}
 		$period_label = array(
-			'daily'   => __( 'Yesterday', 'nexura-short-links' ),
+			'daily'   => __( 'Last 24 Hours', 'nexura-short-links' ),
 			'weekly'  => __( 'Last 7 Days', 'nexura-short-links' ),
 			'monthly' => __( 'Last 30 Days', 'nexura-short-links' ),
 		);
@@ -157,7 +157,7 @@ class Nexura_Short_Links_Email_Digest {
 		$subject = sprintf(
 			/* translators: 1: site name, 2: period label */
 			__( '[%1$s] Link Analytics Digest — %2$s', 'nexura-short-links' ),
-			get_bloginfo( 'name' ),
+			wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES ),
 			$label
 		);
 		$body    = $this->build_email_body( $stats, $label );
@@ -176,6 +176,7 @@ class Nexura_Short_Links_Email_Digest {
 	 */
 	private function get_stats( $lookback ) {
 		global $wpdb;
+		// Clicks are stored in UTC.
 		$since = gmdate( 'Y-m-d H:i:s', strtotime( $lookback ) );
 		// Total clicks.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
@@ -189,7 +190,7 @@ class Nexura_Short_Links_Email_Digest {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$unique_clicks = (int) $wpdb->get_var(
 			$wpdb->prepare(
-				"SELECT COUNT(DISTINCT ip_address) FROM {$wpdb->prefix}nexura_clicks WHERE created_at >= %s AND ip_address != 'Anonymous'",
+				"SELECT COUNT(DISTINCT ip_address, link_id) FROM {$wpdb->prefix}nexura_clicks WHERE created_at >= %s AND ip_address != 'Anonymous'",
 				$since
 			)
 		);
@@ -197,7 +198,7 @@ class Nexura_Short_Links_Email_Digest {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$top_links = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT l.slug, l.title, l.target_url, COUNT(c.id) AS click_count
+				"SELECT l.slug, l.custom_domain, l.title, l.target_url, COUNT(c.id) AS click_count
 				FROM {$wpdb->prefix}nexura_clicks c
 				INNER JOIN {$wpdb->prefix}nexura_links l ON c.link_id = l.id
 				WHERE c.created_at >= %s
@@ -296,8 +297,8 @@ class Nexura_Short_Links_Email_Digest {
 				<?php foreach ( $stats['top_links'] as $link ) : ?>
 				<tr>
 					<td style="padding:10px;border-bottom:1px solid #f1f5f9;font-size:13px;color:#334155;">
-						<strong><?php echo esc_html( $link->title ? $link->title : $link->slug ); ?></strong><br>
-						<span style="color:#94a3b8;font-size:11px;"><?php echo esc_html( home_url( '/' . $link->slug ) ); ?></span>
+						<strong><?php echo esc_html( $link->title ? $link->title : rawurldecode( $link->slug ) ); ?></strong><br>
+						<span style="color:#94a3b8;font-size:11px;"><?php echo esc_html( rawurldecode( Nexura_Short_Links_Helpers::get_short_url( $link->slug, $link->custom_domain ) ) ); ?></span>
 					</td>
 					<td style="padding:10px;border-bottom:1px solid #f1f5f9;font-size:14px;font-weight:700;color:#3b82f6;text-align:right;"><?php echo (int) $link->click_count; ?></td>
 				</tr>

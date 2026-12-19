@@ -26,34 +26,6 @@ class Nexura_Short_Links_Admin_Menu {
 		return in_array( $cap, $allowed_caps, true ) ? $cap : 'manage_options';
 	}
 	/**
-	 * Generate a unique slug (checking existing links in DB).
-	 */
-	private function generate_unique_slug( $slug = '', $length = 6, $exclude_id = 0 ) {
-		global $wpdb;
-		$settings = get_option( 'nexura_settings', array() );
-		$prefix   = isset( $settings['link_prefix'] ) ? trim( sanitize_text_field( $settings['link_prefix'] ), '/' ) : '';
-		if ( empty( $slug ) ) {
-			if ( $length < 4 ) {
-				$length = 4;
-			}
-			do {
-				$rand = wp_generate_password( $length, false, false );
-				$slug = $prefix ? $prefix . '/' . $rand : $rand;
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-				$exists = $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$wpdb->prefix}nexura_links WHERE slug = %s AND id != %d LIMIT 1", $slug, $exclude_id ) );
-			} while ( $exists );
-			return $slug;
-		}
-		$base_slug = $slug;
-		$suffix    = 1;
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		while ( $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$wpdb->prefix}nexura_links WHERE slug = %s AND id != %d LIMIT 1", $slug, $exclude_id ) ) ) {
-			$slug = $base_slug . '-' . $suffix;
-			++$suffix;
-		}
-		return $slug;
-	}
-	/**
 	 * Process form submissions and GET actions before headers are sent.
 	 */
 	public function process_actions() {
@@ -66,14 +38,69 @@ class Nexura_Short_Links_Admin_Menu {
 			return;
 		}
 		$this->handle_form_submissions();
+		$this->handle_list_table_post( $page );
 		$this->handle_get_actions();
+	}
+	/**
+	 * Handle the bulk actions and the search box of the list tables (POST), then redirect to a clean URL
+	 * so that the search term survives sorting and pagination.
+	 *
+	 * @param string $page Current admin page slug.
+	 */
+	private function handle_list_table_post( $page ) {
+		$plurals = array(
+			'nexura-short-links'        => 'links',
+			'nexura-short-links-groups' => 'groups',
+		);
+		if ( ! isset( $plurals[ $page ], $_POST['_wpnonce'], $_POST['s'] ) ) {
+			return;
+		}
+		check_admin_referer( 'bulk-' . $plurals[ $page ] );
+		$action = isset( $_POST['action'] ) ? sanitize_key( $_POST['action'] ) : '';
+		if ( 'nexura-short-links' === $page && 'delete' === $action && ! empty( $_POST['link'] ) && is_array( $_POST['link'] ) ) {
+			foreach ( array_filter( array_map( 'absint', $_POST['link'] ) ) as $link_id ) {
+				$this->delete_link( $link_id );
+			}
+			wp_safe_redirect( admin_url( 'admin.php?page=nexura-short-links&deleted=1' ) );
+			exit;
+		}
+		$args   = array( 'page' => $page );
+		$search = sanitize_text_field( wp_unslash( $_POST['s'] ) );
+		if ( '' !== $search ) {
+			$args['s'] = rawurlencode( $search );
+		}
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended
+		foreach ( array( 'orderby', 'order', 'group_filter' ) as $key ) {
+			if ( isset( $_GET[ $key ] ) ) {
+				$args[ $key ] = sanitize_key( $_GET[ $key ] );
+			}
+		}
+		// Keep the page number typed into the pagination box, unless the search changed.
+		$previous = isset( $_GET['s'] ) ? sanitize_text_field( wp_unslash( $_GET['s'] ) ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( $previous === $search && isset( $_POST['paged'] ) && absint( $_POST['paged'] ) > 1 ) {
+			$args['paged'] = absint( $_POST['paged'] );
+		}
+		wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
+		exit;
+	}
+	/**
+	 * Delete a link together with its click log.
+	 *
+	 * @param int $link_id Link ID.
+	 */
+	private function delete_link( $link_id ) {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$wpdb->delete( $wpdb->prefix . 'nexura_links', array( 'id' => $link_id ), array( '%d' ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$wpdb->delete( $wpdb->prefix . 'nexura_clicks', array( 'link_id' => $link_id ), array( '%d' ) );
 	}
 	/**
 	 * Add plugin menu.
 	 */
 	public function add_plugin_menu() {
-		$settings = get_option( 'nexura_settings', array() );
-		$cap      = isset( $settings['minimum_role'] ) ? $settings['minimum_role'] : 'manage_options';
+		$cap = $this->get_required_cap();
 		add_menu_page(
 			__( 'Nexura Short Links', 'nexura-short-links' ),
 			__( 'Short Links', 'nexura-short-links' ),
@@ -135,7 +162,7 @@ class Nexura_Short_Links_Admin_Menu {
 			'nexura-short-links',
 			__( 'Settings', 'nexura-short-links' ),
 			__( 'Settings', 'nexura-short-links' ),
-			$cap,
+			'manage_options', // The minimum role applies to links only; plugin settings stay with administrators.
 			'nexura-short-links-settings',
 			array( $this, 'render_settings_page' )
 		);
@@ -148,11 +175,11 @@ class Nexura_Short_Links_Admin_Menu {
 			return;
 		}
 		wp_enqueue_style( 'nexura-short-links-admin', NEXURA_SHORT_LINKS_URL . 'assets/css/admin.css', array(), NEXURA_SHORT_LINKS_VERSION );
-		wp_enqueue_style( 'datatables-css', NEXURA_SHORT_LINKS_URL . 'assets/css/vendor/jquery.dataTables.min.css', array(), '2.1.3' );
-		wp_enqueue_script( 'chart-js', NEXURA_SHORT_LINKS_URL . 'assets/js/vendor/chart.js', array(), '4.4.0', true );
-		wp_enqueue_script( 'datatables-js', NEXURA_SHORT_LINKS_URL . 'assets/js/vendor/jquery.dataTables.min.js', array( 'jquery' ), '2.1.3', true );
+		wp_enqueue_style( 'nexura-short-links-datatables-css', NEXURA_SHORT_LINKS_URL . 'assets/css/vendor/jquery.dataTables.min.css', array(), '2.1.4' );
+		wp_enqueue_script( 'nexura-short-links-chart-js', NEXURA_SHORT_LINKS_URL . 'assets/js/vendor/chart.js', array(), '4.5.1', true );
+		wp_enqueue_script( 'nexura-short-links-datatables-js', NEXURA_SHORT_LINKS_URL . 'assets/js/vendor/jquery.dataTables.min.js', array( 'jquery' ), '2.1.4', true );
 		wp_enqueue_script( 'nexura-short-links-qrcode', NEXURA_SHORT_LINKS_URL . 'assets/js/qrcode.js', array(), NEXURA_SHORT_LINKS_VERSION, true );
-		wp_enqueue_script( 'nexura-short-links-admin-js', NEXURA_SHORT_LINKS_URL . 'assets/js/admin.js', array( 'jquery', 'datatables-js', 'nexura-short-links-qrcode' ), NEXURA_SHORT_LINKS_VERSION, true );
+		wp_enqueue_script( 'nexura-short-links-admin-js', NEXURA_SHORT_LINKS_URL . 'assets/js/admin.js', array( 'jquery', 'nexura-short-links-datatables-js', 'nexura-short-links-qrcode' ), NEXURA_SHORT_LINKS_VERSION, true );
 	}
 	/**
 	 * Process CSV Export
@@ -171,7 +198,7 @@ class Nexura_Short_Links_Admin_Menu {
 			header( 'Content-Disposition: attachment; filename=nexura-short-links-export-' . gmdate( 'Y-m-d' ) . '.csv' );
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 			$output = fopen( 'php://output', 'w' );
-			fputcsv( $output, array( 'ID', 'Slug', 'Target URL', 'Title', 'Type', 'Group ID', 'Status', 'Is Nofollow', 'Is Sponsored', 'Forward Params', 'Is Tracking', 'Expire At', 'Password', 'Notes', 'Created At' ) );
+			fputcsv( $output, array( 'ID', 'Slug', 'Target URL', 'Title', 'Type', 'Group ID', 'Status', 'Is Nofollow', 'Is Sponsored', 'Forward Params', 'Is Tracking', 'Expire At', 'Password', 'Notes', 'Created At', 'UTM Source', 'UTM Medium', 'UTM Campaign', 'UTM Term', 'UTM Content', 'Custom Domain', 'Routing Rules' ), ',', '"', '' );
 			foreach ( $links as $link ) {
 				fputcsv(
 					$output,
@@ -191,7 +218,17 @@ class Nexura_Short_Links_Admin_Menu {
 						$link['password'],
 						$link['notes'],
 						$link['created_at'],
-					)
+						$link['utm_source'],
+						$link['utm_medium'],
+						$link['utm_campaign'],
+						$link['utm_term'],
+						$link['utm_content'],
+						$link['custom_domain'],
+						$link['routing_rules'],
+					),
+					',',
+					'"',
+					''
 				);
 			}
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
@@ -215,9 +252,9 @@ class Nexura_Short_Links_Admin_Menu {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 			$output = fopen( 'php://output', 'w' );
 			// Header row.
-			fputcsv( $output, array( 'ID', 'Slug', 'Target URL', 'Title', 'Type', 'Group ID', 'Status', 'Is Nofollow', 'Is Sponsored', 'Forward Params', 'Is Tracking', 'Expire At', 'Password', 'Notes' ) );
+			fputcsv( $output, array( 'ID', 'Slug', 'Target URL', 'Title', 'Type', 'Group ID', 'Status', 'Is Nofollow', 'Is Sponsored', 'Forward Params', 'Is Tracking', 'Expire At', 'Password', 'Notes' ), ',', '"', '' );
 			// Example data row.
-			fputcsv( $output, array( '', 'my-link', 'https://example.com', 'My Sample Link', '307', '0', 'active', '0', '0', '0', '1', '', '', 'Sample note' ) );
+			fputcsv( $output, array( '', 'my-link', 'https://example.com', 'My Sample Link', '307', '0', 'active', '0', '0', '0', '1', '', '', 'Sample note' ), ',', '"', '' );
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $output );
 			exit;
@@ -243,39 +280,48 @@ class Nexura_Short_Links_Admin_Menu {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 			if ( ( $handle = fopen( $file['tmp_name'], 'r' ) ) !== false ) {
 				global $wpdb;
-				$table  = $wpdb->prefix . 'nexura_links';
-				$header = fgetcsv( $handle, 1000, ',' ); // Skip header
+				fgetcsv( $handle, 0, ',', '"', '' ); // Skip header
 				$imported = 0;
-				while ( ( $data = fgetcsv( $handle, 1000, ',' ) ) !== false ) {
+				while ( ( $data = fgetcsv( $handle, 0, ',', '"', '' ) ) !== false ) {
 					// Minimal validation
-					$slug       = isset( $data[1] ) ? sanitize_title( $data[1] ) : '';
+					$slug       = isset( $data[1] ) ? Nexura_Short_Links_Helpers::sanitize_slug( $data[1] ) : '';
 					$target_url = isset( $data[2] ) ? esc_url_raw( $data[2] ) : '';
 					if ( empty( $target_url ) ) {
 						continue;
 					}
-					$slug = $this->generate_unique_slug( $slug );
+					$created_at = ! empty( $data[14] ) ? Nexura_Short_Links_Helpers::sanitize_datetime( $data[14] ) : null;
+					$rules      = ! empty( $data[21] ) ? json_decode( $data[21], true ) : array();
 					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-					$wpdb->insert(
-						$table,
+					$inserted = $wpdb->insert(
+						$wpdb->prefix . 'nexura_links',
 						array(
-							'slug'           => $slug,
+							'slug'           => Nexura_Short_Links_Helpers::unique_slug( $slug ),
 							'target_url'     => $target_url,
-							'title'          => isset( $data[3] ) ? sanitize_text_field( $data[3] ) : '',
-							'type'           => isset( $data[4] ) ? sanitize_text_field( $data[4] ) : '307',
+							'title'          => isset( $data[3] ) ? mb_substr( sanitize_text_field( $data[3] ), 0, 255 ) : '',
+							'type'           => Nexura_Short_Links_Helpers::sanitize_type( isset( $data[4] ) ? trim( $data[4] ) : '307' ),
 							'group_id'       => isset( $data[5] ) ? absint( $data[5] ) : 0,
-							'status'         => isset( $data[6] ) && in_array( $data[6], array( 'active', 'inactive' ) ) ? $data[6] : 'active',
-							'is_nofollow'    => isset( $data[7] ) ? absint( $data[7] ) : 0,
-							'is_sponsored'   => isset( $data[8] ) ? absint( $data[8] ) : 0,
-							'forward_params' => isset( $data[9] ) ? absint( $data[9] ) : 0,
-							'is_tracking'    => isset( $data[10] ) ? absint( $data[10] ) : 0,
-							'expire_at'      => ! empty( $data[11] ) ? sanitize_text_field( $data[11] ) : null,
+							'status'         => isset( $data[6] ) && 'inactive' === $data[6] ? 'inactive' : 'active',
+							'is_nofollow'    => empty( $data[7] ) ? 0 : 1,
+							'is_sponsored'   => empty( $data[8] ) ? 0 : 1,
+							'forward_params' => empty( $data[9] ) ? 0 : 1,
+							'is_tracking'    => empty( $data[10] ) ? 0 : 1,
+							'expire_at'      => isset( $data[11] ) ? Nexura_Short_Links_Helpers::sanitize_datetime( $data[11] ) : null,
 							'password'       => isset( $data[12] ) ? sanitize_text_field( $data[12] ) : '',
-							'notes'          => isset( $data[13] ) ? sanitize_text_field( $data[13] ) : '',
+							'notes'          => isset( $data[13] ) ? sanitize_textarea_field( $data[13] ) : '',
 							'user_id'        => get_current_user_id(),
-							'created_at'     => current_time( 'mysql' ),
+							'created_at'     => $created_at ? $created_at : current_time( 'mysql' ),
+							'utm_source'     => isset( $data[15] ) ? sanitize_text_field( $data[15] ) : '',
+							'utm_medium'     => isset( $data[16] ) ? sanitize_text_field( $data[16] ) : '',
+							'utm_campaign'   => isset( $data[17] ) ? sanitize_text_field( $data[17] ) : '',
+							'utm_term'       => isset( $data[18] ) ? sanitize_text_field( $data[18] ) : '',
+							'utm_content'    => isset( $data[19] ) ? sanitize_text_field( $data[19] ) : '',
+							'custom_domain'  => isset( $data[20] ) ? Nexura_Short_Links_Helpers::sanitize_domain( $data[20] ) : '',
+							'routing_rules'  => $this->encode_routing_rules( is_array( $rules ) ? $rules : array() ),
 						)
 					);
-					++$imported;
+					if ( $inserted ) {
+						++$imported;
+					}
 				}
 				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 				fclose( $handle );
@@ -299,9 +345,6 @@ class Nexura_Short_Links_Admin_Menu {
 		}
 		if ( 'edit_link' === $nexura_action && check_admin_referer( 'nexura_edit_link_nonce' ) ) {
 			$this->update_link();
-		}
-		if ( 'delete_link' === $nexura_action && check_admin_referer( 'nexura_delete_link_nonce' ) ) {
-			$this->delete_link();
 		}
 		if ( 'add_group' === $nexura_action && check_admin_referer( 'nexura_add_group_nonce' ) ) {
 			$this->save_group();
@@ -364,110 +407,91 @@ class Nexura_Short_Links_Admin_Menu {
 		exit;
 	}
 	/**
+	 * Validate routing rules and encode them for storage.
+	 *
+	 * @param array $rules List of arrays with the keys type, value and url.
+	 * @return string JSON, or an empty string when there are no valid rules.
+	 */
+	private function encode_routing_rules( $rules ) {
+		$clean = array();
+		foreach ( $rules as $rule ) {
+			if ( ! is_array( $rule ) || ! isset( $rule['type'], $rule['value'], $rule['url'] ) ) {
+				continue;
+			}
+			$type  = sanitize_text_field( $rule['type'] );
+			$value = sanitize_text_field( $rule['value'] );
+			$url   = esc_url_raw( $rule['url'] );
+			if ( in_array( $type, array( 'country', 'device' ), true ) && '' !== $value && '' !== $url ) {
+				$clean[] = array(
+					'type'  => $type,
+					'value' => $value,
+					'url'   => $url,
+				);
+			}
+		}
+		return $clean ? wp_json_encode( $clean ) : '';
+	}
+	/**
+	 * Collect and sanitize the fields shared by the Add and Edit link forms.
+	 * The nonce is verified in handle_form_submissions().
+	 *
+	 * @param int $link_id ID of the link being edited, 0 for a new link.
+	 * @return array Column => value.
+	 */
+	private function get_posted_link_data( $link_id = 0 ) {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing
+		$post = wp_unslash( $_POST );
+		$text = array();
+		foreach ( array( 'title', 'type', 'slug', 'password', 'custom_domain', 'expire_at', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content' ) as $key ) {
+			$text[ $key ] = isset( $post[ $key ] ) && is_string( $post[ $key ] ) ? $post[ $key ] : '';
+		}
+		$rules = array();
+		if ( isset( $post['routing_type'], $post['routing_value'], $post['routing_url'] ) && is_array( $post['routing_type'] ) ) {
+			foreach ( $post['routing_type'] as $i => $rule_type ) {
+				$rules[] = array(
+					'type'  => $rule_type,
+					'value' => isset( $post['routing_value'][ $i ] ) ? $post['routing_value'][ $i ] : '',
+					'url'   => isset( $post['routing_url'][ $i ] ) ? $post['routing_url'][ $i ] : '',
+				);
+			}
+		}
+		return array(
+			'slug'           => Nexura_Short_Links_Helpers::unique_slug( Nexura_Short_Links_Helpers::sanitize_slug( $text['slug'] ), $link_id ),
+			'target_url'     => isset( $post['target_url'] ) ? esc_url_raw( $post['target_url'] ) : '',
+			'title'          => mb_substr( sanitize_text_field( $text['title'] ), 0, 255 ),
+			'type'           => Nexura_Short_Links_Helpers::sanitize_type( $text['type'] ),
+			'group_id'       => isset( $post['group_id'] ) ? absint( $post['group_id'] ) : 0,
+			'is_nofollow'    => isset( $post['is_nofollow'] ) ? 1 : 0,
+			'is_sponsored'   => isset( $post['is_sponsored'] ) ? 1 : 0,
+			'forward_params' => isset( $post['forward_params'] ) ? 1 : 0,
+			'is_tracking'    => isset( $post['is_tracking'] ) ? 1 : 0,
+			'expire_at'      => Nexura_Short_Links_Helpers::sanitize_datetime( $text['expire_at'] ),
+			'password'       => sanitize_text_field( $text['password'] ),
+			'notes'          => isset( $post['notes'] ) ? sanitize_textarea_field( $post['notes'] ) : '',
+			'utm_source'     => sanitize_text_field( $text['utm_source'] ),
+			'utm_medium'     => sanitize_text_field( $text['utm_medium'] ),
+			'utm_campaign'   => sanitize_text_field( $text['utm_campaign'] ),
+			'utm_term'       => sanitize_text_field( $text['utm_term'] ),
+			'utm_content'    => sanitize_text_field( $text['utm_content'] ),
+			'custom_domain'  => Nexura_Short_Links_Helpers::sanitize_domain( $text['custom_domain'] ),
+			'routing_rules'  => $this->encode_routing_rules( $rules ),
+		);
+	}
+	/**
 	 * Save a new link to the database.
 	 */
 	private function save_link() {
 		global $wpdb;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$target_url = isset( $_POST['target_url'] ) ? esc_url_raw( wp_unslash( $_POST['target_url'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$title      = isset( $_POST['title'] ) ? sanitize_text_field( wp_unslash( $_POST['title'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$slug       = isset( $_POST['slug'] ) ? sanitize_title( wp_unslash( $_POST['slug'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$type       = isset( $_POST['type'] ) ? sanitize_text_field( wp_unslash( $_POST['type'] ) ) : '307';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$group_id   = isset( $_POST['group_id'] ) ? absint( $_POST['group_id'] ) : 0;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$is_nofollow    = isset( $_POST['is_nofollow'] ) ? 1 : 0;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$is_sponsored   = isset( $_POST['is_sponsored'] ) ? 1 : 0;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$forward_params = isset( $_POST['forward_params'] ) ? 1 : 0;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$is_tracking    = isset( $_POST['is_tracking'] ) ? 1 : 0;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$expire_at = ! empty( $_POST['expire_at'] ) ? sanitize_text_field( wp_unslash( $_POST['expire_at'] ) ) : null;
-		if ( ! empty( $expire_at ) && strlen( $expire_at ) === 10 ) {
-			$expire_at .= ' 23:59:59';
+		$data  = $this->get_posted_link_data();
+		$saved = false;
+		if ( '' !== $data['target_url'] ) {
+			$data['user_id']    = get_current_user_id();
+			$data['created_at'] = current_time( 'mysql' );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$saved = $wpdb->insert( $wpdb->prefix . 'nexura_links', $data );
 		}
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$password  = isset( $_POST['password'] ) ? sanitize_text_field( wp_unslash( $_POST['password'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$notes     = isset( $_POST['notes'] ) ? sanitize_textarea_field( wp_unslash( $_POST['notes'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$utm_source   = isset( $_POST['utm_source'] ) ? sanitize_text_field( wp_unslash( $_POST['utm_source'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$utm_medium   = isset( $_POST['utm_medium'] ) ? sanitize_text_field( wp_unslash( $_POST['utm_medium'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$utm_campaign = isset( $_POST['utm_campaign'] ) ? sanitize_text_field( wp_unslash( $_POST['utm_campaign'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$utm_term     = isset( $_POST['utm_term'] ) ? sanitize_text_field( wp_unslash( $_POST['utm_term'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$utm_content  = isset( $_POST['utm_content'] ) ? sanitize_text_field( wp_unslash( $_POST['utm_content'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$custom_domain = isset( $_POST['custom_domain'] ) ? sanitize_text_field( wp_unslash( $_POST['custom_domain'] ) ) : '';
-		$routing_rules = '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		if ( isset( $_POST['routing_type'] ) && is_array( $_POST['routing_type'] ) ) {
-			$rules_array = array();
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-			$count       = count( $_POST['routing_type'] );
-			for ( $i = 0; $i < $count; $i++ ) {
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$r_type = sanitize_text_field( wp_unslash( $_POST['routing_type'][ $i ] ) );
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$r_val  = sanitize_text_field( wp_unslash( $_POST['routing_value'][ $i ] ) );
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$r_url  = esc_url_raw( wp_unslash( $_POST['routing_url'][ $i ] ) );
-				if ( ! empty( $r_type ) && ! empty( $r_val ) && ! empty( $r_url ) ) {
-					$rules_array[] = array(
-						'type'  => $r_type,
-						'value' => $r_val,
-						'url'   => $r_url,
-					);
-				}
-			}
-			if ( ! empty( $rules_array ) ) {
-				$routing_rules = wp_json_encode( $rules_array );
-			}
-		}
-		if ( empty( $target_url ) ) {
-			return; // Validation failed
-		}
-		// Auto-generate or ensure unique slug
-		$settings = get_option( 'nexura_settings', array() );
-		$length   = isset( $settings['slug_length'] ) ? absint( $settings['slug_length'] ) : 6;
-		$slug     = $this->generate_unique_slug( $slug, $length );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$wpdb->insert(
-			$wpdb->prefix . 'nexura_links',
-			array(
-				'slug'           => $slug,
-				'target_url'     => $target_url,
-				'title'          => $title,
-				'type'           => $type,
-				'group_id'       => $group_id,
-				'is_nofollow'    => $is_nofollow,
-				'is_sponsored'   => $is_sponsored,
-				'forward_params' => $forward_params,
-				'is_tracking'    => $is_tracking,
-				'expire_at'      => $expire_at,
-				'password'       => $password,
-				'notes'          => $notes,
-				'user_id'        => get_current_user_id(),
-				'utm_source'     => $utm_source,
-				'utm_medium'     => $utm_medium,
-				'utm_campaign'   => $utm_campaign,
-				'utm_term'       => $utm_term,
-				'utm_content'    => $utm_content,
-				'custom_domain'  => $custom_domain,
-				'routing_rules'  => $routing_rules,
-			),
-			array( '%s', '%s', '%s', '%s', '%d', '%d', '%d', '%d', '%d', '%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s' )
-		);
 		// Redirect to avoid form resubmission
-		wp_safe_redirect( admin_url( 'admin.php?page=nexura-short-links&success=1' ) );
+		wp_safe_redirect( admin_url( 'admin.php?page=nexura-short-links&' . ( $saved ? 'success=1' : 'save_error=1' ) ) );
 		exit;
 	}
 	/**
@@ -475,108 +499,15 @@ class Nexura_Short_Links_Admin_Menu {
 	 */
 	private function update_link() {
 		global $wpdb;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$link_id    = isset( $_POST['link_id'] ) ? absint( $_POST['link_id'] ) : 0;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$target_url = isset( $_POST['target_url'] ) ? esc_url_raw( wp_unslash( $_POST['target_url'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$title      = isset( $_POST['title'] ) ? sanitize_text_field( wp_unslash( $_POST['title'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$slug       = isset( $_POST['slug'] ) ? sanitize_title( wp_unslash( $_POST['slug'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$type       = isset( $_POST['type'] ) ? sanitize_text_field( wp_unslash( $_POST['type'] ) ) : '307';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$group_id   = isset( $_POST['group_id'] ) ? absint( $_POST['group_id'] ) : 0;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$is_nofollow    = isset( $_POST['is_nofollow'] ) ? 1 : 0;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$is_sponsored   = isset( $_POST['is_sponsored'] ) ? 1 : 0;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$forward_params = isset( $_POST['forward_params'] ) ? 1 : 0;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$is_tracking    = isset( $_POST['is_tracking'] ) ? 1 : 0;
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$expire_at = ! empty( $_POST['expire_at'] ) ? sanitize_text_field( wp_unslash( $_POST['expire_at'] ) ) : null;
-		if ( ! empty( $expire_at ) && strlen( $expire_at ) === 10 ) {
-			$expire_at .= ' 23:59:59';
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing
+		$link_id = isset( $_POST['link_id'] ) ? absint( $_POST['link_id'] ) : 0;
+		$data    = $this->get_posted_link_data( $link_id );
+		$saved   = false;
+		if ( $link_id && '' !== $data['target_url'] ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$saved = false !== $wpdb->update( $wpdb->prefix . 'nexura_links', $data, array( 'id' => $link_id ) );
 		}
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$password  = isset( $_POST['password'] ) ? sanitize_text_field( wp_unslash( $_POST['password'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$notes     = isset( $_POST['notes'] ) ? sanitize_textarea_field( wp_unslash( $_POST['notes'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$utm_source   = isset( $_POST['utm_source'] ) ? sanitize_text_field( wp_unslash( $_POST['utm_source'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$utm_medium   = isset( $_POST['utm_medium'] ) ? sanitize_text_field( wp_unslash( $_POST['utm_medium'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$utm_campaign = isset( $_POST['utm_campaign'] ) ? sanitize_text_field( wp_unslash( $_POST['utm_campaign'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$utm_term     = isset( $_POST['utm_term'] ) ? sanitize_text_field( wp_unslash( $_POST['utm_term'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$utm_content  = isset( $_POST['utm_content'] ) ? sanitize_text_field( wp_unslash( $_POST['utm_content'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		$custom_domain = isset( $_POST['custom_domain'] ) ? sanitize_text_field( wp_unslash( $_POST['custom_domain'] ) ) : '';
-		$routing_rules = '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		if ( isset( $_POST['routing_type'] ) && is_array( $_POST['routing_type'] ) ) {
-			$rules_array = array();
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-			$count       = count( $_POST['routing_type'] );
-			for ( $i = 0; $i < $count; $i++ ) {
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$r_type = sanitize_text_field( wp_unslash( $_POST['routing_type'][ $i ] ) );
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$r_val  = sanitize_text_field( wp_unslash( $_POST['routing_value'][ $i ] ) );
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$r_url  = esc_url_raw( wp_unslash( $_POST['routing_url'][ $i ] ) );
-				if ( ! empty( $r_type ) && ! empty( $r_val ) && ! empty( $r_url ) ) {
-					$rules_array[] = array(
-						'type'  => $r_type,
-						'value' => $r_val,
-						'url'   => $r_url,
-					);
-				}
-			}
-			if ( ! empty( $rules_array ) ) {
-				$routing_rules = wp_json_encode( $rules_array );
-			}
-		}
-		if ( ! $link_id || empty( $target_url ) ) {
-			return; // Validation failed
-		}
-		// Auto-generate or ensure unique slug (excluding current link ID)
-		$settings = get_option( 'nexura_settings', array() );
-		$length   = isset( $settings['slug_length'] ) ? absint( $settings['slug_length'] ) : 6;
-		$slug     = $this->generate_unique_slug( $slug, $length, $link_id );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$wpdb->update(
-			$wpdb->prefix . 'nexura_links',
-			array(
-				'slug'           => $slug,
-				'target_url'     => $target_url,
-				'title'          => $title,
-				'type'           => $type,
-				'group_id'       => $group_id,
-				'is_nofollow'    => $is_nofollow,
-				'is_sponsored'   => $is_sponsored,
-				'forward_params' => $forward_params,
-				'is_tracking'    => $is_tracking,
-				'expire_at'      => $expire_at,
-				'password'       => $password,
-				'notes'          => $notes,
-				'utm_source'     => $utm_source,
-				'utm_medium'     => $utm_medium,
-				'utm_campaign'   => $utm_campaign,
-				'utm_term'       => $utm_term,
-				'utm_content'    => $utm_content,
-				'custom_domain'  => $custom_domain,
-				'routing_rules'  => $routing_rules,
-			),
-			array( 'id' => $link_id ),
-			array( '%s', '%s', '%s', '%s', '%d', '%d', '%d', '%d', '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s' ),
-			array( '%d' )
-		);
-		wp_safe_redirect( admin_url( 'admin.php?page=nexura-short-links&updated=1' ) );
+		wp_safe_redirect( admin_url( 'admin.php?page=nexura-short-links&' . ( $saved ? 'updated=1' : 'save_error=1' ) ) );
 		exit;
 	}
 	/**
@@ -595,10 +526,7 @@ class Nexura_Short_Links_Admin_Menu {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 			if ( 'delete' === $_GET['action'] ) {
 				check_admin_referer( 'nexura_delete_link_' . $link_id );
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-				$wpdb->delete( $wpdb->prefix . 'nexura_links', array( 'id' => $link_id ), array( '%d' ) );
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-				$wpdb->delete( $wpdb->prefix . 'nexura_clicks', array( 'link_id' => $link_id ), array( '%d' ) );
+				$this->delete_link( $link_id );
 				wp_safe_redirect( admin_url( 'admin.php?page=nexura-short-links&deleted=1' ) );
 				exit;
 			}
@@ -716,6 +644,14 @@ class Nexura_Short_Links_Admin_Menu {
 			<?php
  endif; ?>
 			<?php
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			if ( isset( $_GET['save_error'] ) ) :
+				?>
+				<div style="background: #fef2f2; border-left: 4px solid #ef4444; padding: 15px 20px; margin-bottom: 20px; border-radius: 4px;">
+					<span style="color: #991b1b; font-size: 14px;"><?php esc_html_e( 'The link could not be saved. Please check the target URL and try again.', 'nexura-short-links' ); ?></span>
+				</div>
+			<?php endif; ?>
+			<?php
  if ( 'links' === $current_tab ) : ?>
 				<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
 					<h1 style="display:flex; align-items:center; gap: 15px; margin: 0; font-size: 24px; font-weight: 700; line-height: 1;">
@@ -753,7 +689,7 @@ class Nexura_Short_Links_Admin_Menu {
 	private function render_add_link_page() {
 		$settings       = get_option( 'nexura_settings', array() );
 		$default_type   = isset( $settings['default_type'] ) ? $settings['default_type'] : '307';
-		$def_nofollow   = isset( $settings['nofollow'] ) ? (int) $settings['nofollow'] : 1;
+		$def_nofollow   = isset( $settings['nofollow'] ) ? (int) $settings['nofollow'] : 0;
 		$def_sponsored  = isset( $settings['sponsored'] ) ? (int) $settings['sponsored'] : 0;
 		$def_forward    = isset( $settings['parameter_forwarding'] ) ? (int) $settings['parameter_forwarding'] : 0;
 		$def_tracking   = isset( $settings['tracking'] ) ? (int) $settings['tracking'] : 1;
@@ -905,7 +841,7 @@ class Nexura_Short_Links_Admin_Menu {
 					<div class="nexura-form-row">
 						<label><?php
  esc_html_e( 'Expiration Date', 'nexura-short-links' ); ?></label>
-						<input type="date" name="expire_at" class="nsl-input" style="max-width: 200px;">
+						<input type="datetime-local" name="expire_at" class="nsl-input" style="max-width: 240px;">
 					</div>
 					
 					<div class="nexura-form-row">
@@ -995,9 +931,6 @@ class Nexura_Short_Links_Admin_Menu {
 	 */
 	private function render_analytics_tab() {
 		global $wpdb;
-		$links_table  = $wpdb->prefix . 'nexura_links';
-		$clicks_table = $wpdb->prefix . 'nexura_clicks';
-		$groups_table = $wpdb->prefix . 'nexura_groups';
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$total_links = (int) $wpdb->get_var( "SELECT COUNT(id) FROM {$wpdb->prefix}nexura_links" );
 		if ( $total_links === 0 ) {
@@ -1060,7 +993,7 @@ class Nexura_Short_Links_Admin_Menu {
 							'icon' => 'dashicons-tag',
 						),
 						'WooCommerce & EDD Integration'  => array(
-							'desc' => 'Seamlessly works with popular eCommerce plugins.',
+							'desc' => 'Auto-create short links for products and other custom post types.',
 							'icon' => 'dashicons-cart',
 						),
 						'Detailed Click Reporting'       => array(
@@ -1120,7 +1053,7 @@ class Nexura_Short_Links_Admin_Menu {
 							'icon' => 'dashicons-admin-network',
 						),
 						'Anonymize Personal Data (GDPR)' => array(
-							'desc' => 'Hash visitor IP addresses to ensure GDPR compliance.',
+							'desc' => 'Store clicks without IP addresses or any other personal data.',
 							'icon' => 'dashicons-privacy',
 						),
 					);
@@ -1149,17 +1082,20 @@ class Nexura_Short_Links_Admin_Menu {
 		$total_clicks = (int) $wpdb->get_var( "SELECT COUNT(id) FROM {$wpdb->prefix}nexura_clicks" . $where_clause );
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$unique_clicks = (int) $wpdb->get_var( "SELECT COUNT(DISTINCT ip_address, link_id) FROM {$wpdb->prefix}nexura_clicks" . $where_clause );
-		// Chart Data
+		// Chart Data. Clicks are stored in UTC and grouped by day in the site timezone.
+		$utc_offset = (int) wp_timezone()->getOffset( new DateTime( 'now', new DateTimeZone( 'UTC' ) ) );
+		$first_day  = gmdate( 'Y-m-d 00:00:00', time() + $utc_offset - 29 * DAY_IN_SECONDS );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$daily_clicks = $wpdb->get_results( $wpdb->prepare( "SELECT DATE(DATE_ADD(created_at, INTERVAL %d SECOND)) AS day, COUNT(id) AS total, COUNT(DISTINCT ip_address, link_id) AS uniques FROM {$wpdb->prefix}nexura_clicks WHERE created_at >= DATE_SUB(%s, INTERVAL %d SECOND)", $utc_offset, $first_day, $utc_offset ) . $and_where . ' GROUP BY day', OBJECT_K );
 		$chart_labels = array();
 		$chart_total  = array();
 		$chart_unique = array();
 		for ( $i = 29; $i >= 0; $i-- ) {
-			$date           = gmdate( 'Y-m-d', strtotime( "-$i days" ) );
-			$chart_labels[] = gmdate( 'M d', strtotime( $date ) );
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$chart_total[] = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(id) FROM {$wpdb->prefix}nexura_clicks WHERE DATE(created_at) = %s" . $and_where, $date ) );
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$chart_unique[] = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(DISTINCT ip_address, link_id) FROM {$wpdb->prefix}nexura_clicks WHERE DATE(created_at) = %s" . $and_where, $date ) );
+			$timestamp      = time() + $utc_offset - $i * DAY_IN_SECONDS;
+			$day            = gmdate( 'Y-m-d', $timestamp );
+			$chart_labels[] = gmdate( 'M d', $timestamp );
+			$chart_total[]  = isset( $daily_clicks[ $day ] ) ? (int) $daily_clicks[ $day ]->total : 0;
+			$chart_unique[] = isset( $daily_clicks[ $day ] ) ? (int) $daily_clicks[ $day ]->uniques : 0;
 		}
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$top_locations = $wpdb->get_results( "SELECT IF(country='', 'Unknown', country) as name, COUNT(id) as count FROM {$wpdb->prefix}nexura_clicks" . $where_clause . ' GROUP BY name ORDER BY count DESC LIMIT 5' );
@@ -1173,24 +1109,26 @@ class Nexura_Short_Links_Admin_Menu {
 		$top_platforms = $wpdb->get_results( "SELECT IF(platform='', 'Unknown', platform) as name, COUNT(id) as count FROM {$wpdb->prefix}nexura_clicks" . $where_clause . ' GROUP BY name ORDER BY count DESC LIMIT 5' );
 		$recent_clicks_where = $link_id_filter > 0 ? $wpdb->prepare( ' WHERE c.link_id = %d', $link_id_filter ) : '';
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$recent_clicks = $wpdb->get_results( "SELECT c.*, l.slug as link_slug, l.title as link_title FROM {$wpdb->prefix}nexura_clicks c LEFT JOIN {$wpdb->prefix}nexura_links l ON c.link_id = l.id" . $recent_clicks_where . ' ORDER BY c.id DESC LIMIT 1000' );
+		$recent_clicks = $wpdb->get_results( "SELECT c.*, l.slug as link_slug, l.title as link_title, l.custom_domain as link_domain FROM {$wpdb->prefix}nexura_clicks c LEFT JOIN {$wpdb->prefix}nexura_links l ON c.link_id = l.id" . $recent_clicks_where . ' ORDER BY c.id DESC LIMIT 1000' );
 		?>
 		<?php
- if ( $link_id_filter > 0 ) : ?>
-			<?php
+		$link_info = null;
+		if ( $link_id_filter > 0 ) {
 			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$link_info = $wpdb->get_row( $wpdb->prepare( "SELECT title, slug FROM {$wpdb->prefix}nexura_links WHERE id = %d", $link_id_filter ) );
+		}
+		if ( $link_info ) :
 			?>
 			<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; background: #fff; padding: 15px 20px; border-radius: 8px; border: 1px solid #e2e8f0; border-left: 4px solid #5b5cff;">
 				<div>
 					<h2 style="margin: 0; font-size: 16px; color: #1e293b;">
 						<?php
 						/* translators: %s: Link title or slug */
-						printf( esc_html__( 'Analytics for Link: %s', 'nexura-short-links' ), '<strong>' . esc_html( ! empty( $link_info->title ) ? $link_info->title : $link_info->slug ) . '</strong>' );
+						printf( esc_html__( 'Analytics for Link: %s', 'nexura-short-links' ), '<strong>' . esc_html( ! empty( $link_info->title ) ? $link_info->title : rawurldecode( $link_info->slug ) ) . '</strong>' );
 						?>
 					</h2>
 					<div style="font-family: monospace; color: #64748b; font-size: 13px; margin-top: 4px;">/<?php
- echo esc_html( $link_info->slug ); ?></div>
+ echo esc_html( rawurldecode( $link_info->slug ) ); ?></div>
 				</div>
 				<a href="?page=nexura-short-links&tab=analytics" class="nexura-btn" style="background: transparent; border: 1px solid #cbd5e1; color: #475569;">
 					<span class="dashicons dashicons-arrow-left-alt" style="margin-right: 5px; line-height: 1.5;"></span> <?php
@@ -1339,6 +1277,7 @@ class Nexura_Short_Links_Admin_Menu {
 		<div class="nsl-dash-card">
 			<h3 class="nsl-dash-title" style="margin-bottom: 20px;"><?php
  esc_html_e( 'Clicks Details', 'nexura-short-links' ); ?></h3>
+			<div style="overflow-x: auto;">
 			<table id="nsl-clicks-details-table" class="nsl-table" style="width: 100%; border-collapse: collapse;">
 				<thead>
 					<tr>
@@ -1361,13 +1300,11 @@ class Nexura_Short_Links_Admin_Menu {
 							} elseif ( strtolower( $click->device ) === 'tablet' ) {
 								$device_icon = 'dashicons-tablet';
 							}
-							// Convert country code to flag emoji if it's 2 chars
+							// Convert a two-letter country code to its flag emoji.
 							$flag = '';
-							if ( ! empty( $click->country ) && $click->country !== 'Unknown' ) {
-								if ( strlen( $click->country ) === 2 ) {
-									$flag = mb_convert_encoding( '&#' . ( 127397 + ord( strtoupper( $click->country )[0] ) ) . ';&#' . ( 127397 + ord( strtoupper( $click->country )[1] ) ) . ';', 'UTF-8', 'HTML-ENTITIES' );
-								} else {
-									$flag = $click->country; // full name
+							if ( preg_match( '/^[A-Z]{2}$/', strtoupper( $click->country ) ) ) {
+								foreach ( str_split( strtoupper( $click->country ) ) as $letter ) {
+									$flag .= html_entity_decode( '&#' . ( 127397 + ord( $letter ) ) . ';', ENT_QUOTES, 'UTF-8' );
 								}
 							}
 							$browser = ! empty( $click->browser ) ? $click->browser : 'Unknown';
@@ -1387,20 +1324,20 @@ class Nexura_Short_Links_Admin_Menu {
 								</td>
 								<td style="word-break: break-all; font-family: monospace; font-size: 12px; color: #334155; font-weight: 600;">
 									<?php
- echo esc_html( ! empty( $click->uri ) ? $click->uri : '-' ); ?>
+ echo esc_html( ! empty( $click->uri ) ? rawurldecode( $click->uri ) : '-' ); ?>
 								</td>
 								<td>
 									<a href="<?php
- echo esc_url( home_url( '/' . $click->link_slug ) ); ?>" target="_blank" style="text-decoration:none; color: #5b5cff; font-weight: 500;">
+ echo esc_url( Nexura_Short_Links_Helpers::get_short_url( (string) $click->link_slug, (string) $click->link_domain ) ); ?>" target="_blank" style="text-decoration:none; color: #5b5cff; font-weight: 500;">
 										<?php
- echo esc_html( ! empty( $click->link_title ) ? $click->link_title : $click->link_slug ); ?>
+ echo esc_html( ! empty( $click->link_title ) ? $click->link_title : rawurldecode( (string) $click->link_slug ) ); ?>
 									</a>
 								</td>
 								<td style="color: #64748b;"><?php
  echo esc_html( ! empty( $click->host ) ? $click->host : '-' ); ?></td>
 								<td style="color: #64748b; word-break: break-all;"><?php
  echo esc_html( ! empty( $click->referrer ) ? $click->referrer : 'Direct' ); ?></td>
-								<td style="color: #64748b;"><?php
+								<td style="color: #64748b;" data-order="<?php echo esc_attr( strtotime( $click->created_at ) ); ?>"><?php
  echo esc_html( wp_date( 'M d, Y h:i a', strtotime( $click->created_at ) ) ); ?></td>
 								<td>
 									<div style="display:flex; align-items:center; gap: 8px;">
@@ -1432,6 +1369,7 @@ class Nexura_Short_Links_Admin_Menu {
  endif; ?>
 				</tbody>
 			</table>
+			</div>
 		</div>
 		<?php
 		$chart_script = "
@@ -1475,7 +1413,7 @@ class Nexura_Short_Links_Admin_Menu {
 		}
 		document.addEventListener('DOMContentLoaded', renderNslChart);
 		";
-		wp_add_inline_script( 'chart-js', $chart_script );
+		wp_add_inline_script( 'nexura-short-links-chart-js', $chart_script );
 	}
 	/**
 	 * Render the full page Edit Link form.
@@ -1526,7 +1464,7 @@ class Nexura_Short_Links_Admin_Menu {
 							<span style="background: #f8fafc; border: 1px solid #cbd5e1; border-right: none; padding: 10px 15px; border-radius: 6px 0 0 6px; color: #64748b;"><?php
  echo esc_url( home_url( '/' ) ); ?></span>
 							<input type="text" name="slug" value="<?php
- echo esc_attr( $link->slug ); ?>" style="border-radius: 0 6px 6px 0; flex: 1; max-width: 300px;" class="nsl-input">
+ echo esc_attr( rawurldecode( $link->slug ) ); ?>" style="border-radius: 0 6px 6px 0; flex: 1; max-width: 300px;" class="nsl-input">
 						</div>
 					</div>
 					
@@ -1631,8 +1569,6 @@ class Nexura_Short_Links_Admin_Menu {
 									$rules = json_decode( $link->routing_rules, true );
 									if ( is_array( $rules ) ) {
 										foreach ( $rules as $rule ) {
-											$type_country_sel = ( 'country' === $rule['type'] ) ? 'selected' : '';
-											$type_device_sel  = ( 'device' === $rule['type'] ) ? 'selected' : '';
 											?>
 											<div style="display: flex; gap: 10px; margin-bottom: 10px; align-items: center;">
 												<select name="routing_type[]" class="nsl-input" style="width: 120px;">
@@ -1682,8 +1618,8 @@ class Nexura_Short_Links_Admin_Menu {
 					<div class="nexura-form-row">
 						<label><?php
  esc_html_e( 'Expiration Date', 'nexura-short-links' ); ?></label>
-						<input type="date" name="expire_at" value="<?php
- echo esc_attr( $link->expire_at ? wp_date( 'Y-m-d', strtotime( $link->expire_at ) ) : '' ); ?>" class="nsl-input" style="max-width: 200px;">
+						<input type="datetime-local" name="expire_at" value="<?php
+ echo esc_attr( $link->expire_at ? mysql2date( 'Y-m-d\TH:i', $link->expire_at, false ) : '' ); ?>" class="nsl-input" style="max-width: 240px;">
 					</div>
 					
 					<div class="nexura-form-row">
@@ -1714,7 +1650,7 @@ class Nexura_Short_Links_Admin_Menu {
 					<div style="margin-top: 30px; display: flex; gap: 10px;">
 						<button type="submit" class="nexura-btn nexura-btn-primary" style="background: #5b5cff; border-color: #5b5cff;"><?php
  esc_html_e( 'Update Link', 'nexura-short-links' ); ?></button>
-						<button type="button" class="nexura-btn" style="border: 1px solid #10b981; color: #10b981; background: transparent;" onclick="nslOpenQrModal('<?php echo esc_js( home_url( '/' . $link->slug ) ); ?>', '<?php echo esc_js( $link->title ? $link->title : $link->slug ); ?>', '<?php echo esc_js( $link->slug ); ?>')"><?php
+						<button type="button" class="nexura-btn" style="border: 1px solid #10b981; color: #10b981; background: transparent;" onclick="nslOpenQrModal('<?php echo esc_js( Nexura_Short_Links_Helpers::get_short_url( $link->slug, $link->custom_domain ) ); ?>', '<?php echo esc_js( $link->title ? $link->title : rawurldecode( $link->slug ) ); ?>', '<?php echo esc_js( $link->slug ); ?>')"><?php
  esc_html_e( 'QR Code', 'nexura-short-links' ); ?></button>
 						<a href="?page=nexura-short-links" class="nexura-btn" style="border: 1px solid #5b5cff; color: #5b5cff; background: transparent;"><?php
  esc_html_e( 'Cancel', 'nexura-short-links' ); ?></a>
@@ -1765,11 +1701,11 @@ class Nexura_Short_Links_Admin_Menu {
 			<?php
  endif; ?>
 			<?php
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
- if ( isset( $_GET['reset_stats'] ) && '1' === $_GET['reset_stats'] ) : ?>
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			if ( isset( $_GET['updated'] ) && '1' === $_GET['updated'] ) :
+				?>
 				<div style="background: #eaf6ec; border-left: 4px solid #10b981; padding: 15px 20px; margin-bottom: 20px; border-radius: 4px;">
-					<span style="color: #065f46; font-size: 14px;"><?php
- esc_html_e( 'Statistics successfully reset for the link.', 'nexura-short-links' ); ?></span>
+					<span style="color: #065f46; font-size: 14px;"><?php esc_html_e( 'Group updated successfully!', 'nexura-short-links' ); ?></span>
 				</div>
 			<?php
  endif; ?>
@@ -1791,11 +1727,11 @@ class Nexura_Short_Links_Admin_Menu {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 				if ( isset( $_GET['action'] ) && 'edit' === $_GET['action'] && isset( $_GET['group'] ) ) {
 					global $wpdb;
-					$is_edit    = true;
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 					$group_id   = absint( $_GET['group'] );
 					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 					$edit_group = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$wpdb->prefix}nexura_groups WHERE id = %d", $group_id ) );
+					$is_edit    = ! empty( $edit_group );
 				}
 				?>
 				<div style="width: 300px; background: #fff; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); border: 1px solid #e2e8f0;">
@@ -1941,9 +1877,17 @@ class Nexura_Short_Links_Admin_Menu {
 								array( 'Is Sponsored', __( 'No (default: 0)', 'nexura-short-links' ), '0 or 1' ),
 								array( 'Forward Params', __( 'No (default: 0)', 'nexura-short-links' ), '0 or 1' ),
 								array( 'Is Tracking', __( 'No (default: 0)', 'nexura-short-links' ), '0 or 1' ),
-								array( 'Expire At', __( 'No', 'nexura-short-links' ), '2025-12-31 23:59:00' ),
+								array( 'Expire At', __( 'No', 'nexura-short-links' ), '2027-12-31 23:59:00' ),
 								array( 'Password', __( 'No', 'nexura-short-links' ), 'secret123' ),
 								array( 'Notes', __( 'No', 'nexura-short-links' ), 'Campaign A' ),
+								array( 'Created At', __( 'No (default: now)', 'nexura-short-links' ), '2026-01-15 10:00:00' ),
+								array( 'UTM Source', __( 'No', 'nexura-short-links' ), 'facebook' ),
+								array( 'UTM Medium', __( 'No', 'nexura-short-links' ), 'social' ),
+								array( 'UTM Campaign', __( 'No', 'nexura-short-links' ), 'summer_sale' ),
+								array( 'UTM Term', __( 'No', 'nexura-short-links' ), 'shoes' ),
+								array( 'UTM Content', __( 'No', 'nexura-short-links' ), 'logolink' ),
+								array( 'Custom Domain', __( 'No', 'nexura-short-links' ), 'go.example.com' ),
+								array( 'Routing Rules', __( 'No (JSON, as exported)', 'nexura-short-links' ), '[{"type":"country","value":"BD","url":"https://example.com/bd"}]' ),
 							);
 							foreach ( $nexura_csv_cols as $i => $col ) :
 								$nexura_col_bg = ( $i % 2 === 0 ) ? '#f8fafc' : '#fff';
@@ -1966,7 +1910,10 @@ class Nexura_Short_Links_Admin_Menu {
 					<input type="hidden" name="nexura_action" value="import_csv">
 					<div style="border: 2px dashed #cbd5e1; padding: 30px; border-radius: 8px; text-align: center; margin-bottom: 20px; background: #f8fafc;">
 						<input type="file" name="csv_file" id="nexura_csv_file" accept=".csv" required style="margin-bottom: 15px;">
-						<p style="font-size: 12px; color: #94a3b8; margin: 0;"><?php esc_html_e( 'Maximum file size: 2MB. Only .csv files are accepted.', 'nexura-short-links' ); ?></p>
+						<p style="font-size: 12px; color: #94a3b8; margin: 0;"><?php
+							/* translators: %s: Maximum upload size, e.g. 2 MB */
+							printf( esc_html__( 'Maximum file size: %s. Only .csv files are accepted.', 'nexura-short-links' ), esc_html( size_format( wp_max_upload_size() ) ) );
+							?></p>
 					</div>
 					<button type="submit" class="nexura-btn nexura-btn-primary" style="background: #5b5cff; border-color: #5b5cff;"><?php esc_html_e( 'Import CSV', 'nexura-short-links' ); ?></button>
 				</form>
@@ -2068,7 +2015,7 @@ class Nexura_Short_Links_Admin_Menu {
 									<?php esc_html_e( '1. Getting Started — Creating Short Links', 'nexura-short-links' ); ?>
 								</h3>
 								<p style="color:#475569;font-size:14px;line-height:1.7;margin:0 0 10px;">
-									<?php esc_html_e( 'Go to Short Links → All Links and click "Create New Link". Enter your destination URL. You can set a custom slug (e.g. /go/promo) or let the plugin generate a random one. Choose your redirect type:', 'nexura-short-links' ); ?>
+									<?php esc_html_e( 'Go to Short Links → Links and click "Add New". Enter your destination URL. You can set a custom slug (e.g. /go/promo) or let the plugin generate a random one. Choose your redirect type:', 'nexura-short-links' ); ?>
 								</p>
 								<ul style="color:#475569;font-size:13px;line-height:1.8;margin:0;padding-left:20px;">
 									<li><strong>301</strong> — <?php esc_html_e( 'Permanent redirect (best for SEO, link juice passes through)', 'nexura-short-links' ); ?></li>
@@ -2085,7 +2032,7 @@ class Nexura_Short_Links_Admin_Menu {
 									<?php esc_html_e( '2. Click Analytics & Reporting', 'nexura-short-links' ); ?>
 								</h3>
 								<p style="color:#475569;font-size:14px;line-height:1.7;margin:0 0 10px;">
-									<?php esc_html_e( 'Enable "Click Tracking" on a link to record every click. View detailed reports from the Dashboard or by clicking "Analytics" on any link row. Reports include:', 'nexura-short-links' ); ?>
+									<?php esc_html_e( 'Enable "Tracking" on a link to record every click. View detailed reports from the Dashboard or by clicking "Statistics" on any link row. Reports include:', 'nexura-short-links' ); ?>
 								</p>
 								<ul style="color:#475569;font-size:13px;line-height:1.8;margin:0;padding-left:20px;">
 									<li><?php esc_html_e( 'Total vs. Unique clicks (by IP)', 'nexura-short-links' ); ?></li>
@@ -2190,10 +2137,10 @@ class Nexura_Short_Links_Admin_Menu {
 									<strong><?php esc_html_e( 'Export:', 'nexura-short-links' ); ?></strong> <?php esc_html_e( 'Go to Short Links → Tools → Export CSV to download all your links as a backup file.', 'nexura-short-links' ); ?>
 								</p>
 								<p style="color:#475569;font-size:14px;line-height:1.7;margin:0 0 8px;">
-									<strong><?php esc_html_e( 'Import:', 'nexura-short-links' ); ?></strong> <?php esc_html_e( 'Go to Short Links → Import Links. Download the Sample CSV template to see the required column order, fill it in, then upload.', 'nexura-short-links' ); ?>
+									<strong><?php esc_html_e( 'Import:', 'nexura-short-links' ); ?></strong> <?php esc_html_e( 'Go to Short Links → Import. Download the Sample CSV template to see the required column order, fill it in, then upload.', 'nexura-short-links' ); ?>
 								</p>
 								<p style="color:#64748b;font-size:13px;margin:0;background:#f0fdf4;padding:10px 14px;border-radius:6px;border-left:3px solid #84cc16;">
-									&#128161; <?php esc_html_e( 'Column order: ID, Slug, Target URL, Title, Type, Group ID, Status, Is Nofollow, Is Sponsored, Forward Params, Is Tracking, Expire At, Password, Notes.', 'nexura-short-links' ); ?>
+									&#128161; <?php esc_html_e( 'Column order: ID, Slug, Target URL, Title, Type, Group ID, Status, Is Nofollow, Is Sponsored, Forward Params, Is Tracking, Expire At, Password, Notes. Exported files also contain Created At, the UTM fields, Custom Domain and Routing Rules, and can be imported as they are.', 'nexura-short-links' ); ?>
 								</p>
 							</div>
 
@@ -2355,6 +2302,19 @@ class Nexura_Short_Links_Admin_Menu {
 		<?php
 	}
 	/**
+	 * Return a posted value when it is one of the allowed choices, otherwise the first choice.
+	 * The nonce is verified in render_settings_page().
+	 *
+	 * @param string   $key     Field name.
+	 * @param string[] $choices Allowed values, default first.
+	 * @return string
+	 */
+	private function get_posted_choice( $key, $choices ) {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing
+		$value = isset( $_POST[ $key ] ) ? sanitize_text_field( wp_unslash( $_POST[ $key ] ) ) : '';
+		return in_array( $value, $choices, true ) ? $value : $choices[0];
+	}
+	/**
 	 * Render Settings Page
 	 */
 	public function render_settings_page() {
@@ -2362,23 +2322,23 @@ class Nexura_Short_Links_Admin_Menu {
 		$tab = isset( $_GET['tab'] ) ? sanitize_text_field( wp_unslash( $_GET['tab'] ) ) : 'general';
 		// Handle save
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		if ( current_user_can( $this->get_required_cap() ) && isset( $_POST['nexura_settings_nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['nexura_settings_nonce'] ) ), 'nexura_save_settings' ) ) {
+		if ( current_user_can( 'manage_options' ) && isset( $_POST['nexura_settings_nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['nexura_settings_nonce'] ) ), 'nexura_save_settings' ) ) {
 			$options = get_option( 'nexura_settings', array() );
 			if ( 'general' === $tab ) {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$options['anonymise_clicks']      = isset( $_POST['anonymise_clicks'] ) ? sanitize_text_field( wp_unslash( $_POST['anonymise_clicks'] ) ) : 'do_not_anonymise';
+				$options['anonymise_clicks']      = $this->get_posted_choice( 'anonymise_clicks', array( 'do_not_anonymise', 'anonymise_ip', 'anonymise_all' ) );
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 				$options['remove_data_uninstall'] = isset( $_POST['remove_data_uninstall'] ) ? 1 : 0;
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$options['minimum_role']          = isset( $_POST['minimum_role'] ) ? sanitize_text_field( wp_unslash( $_POST['minimum_role'] ) ) : 'manage_options';
+				$options['minimum_role']          = $this->get_posted_choice( 'minimum_role', array( 'manage_options', 'edit_pages', 'publish_posts', 'edit_posts' ) );
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 				$options['blocked_ips']           = isset( $_POST['blocked_ips'] ) ? sanitize_textarea_field( wp_unslash( $_POST['blocked_ips'] ) ) : '';
 			}
 			if ( 'links' === $tab ) {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$options['default_type']         = isset( $_POST['default_type'] ) ? sanitize_text_field( wp_unslash( $_POST['default_type'] ) ) : '307';
+				$options['default_type']         = Nexura_Short_Links_Helpers::sanitize_type( isset( $_POST['default_type'] ) ? sanitize_text_field( wp_unslash( $_POST['default_type'] ) ) : '307' );
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$options['link_prefix']          = isset( $_POST['link_prefix'] ) ? sanitize_text_field( wp_unslash( $_POST['link_prefix'] ) ) : '';
+				$options['link_prefix']          = isset( $_POST['link_prefix'] ) ? Nexura_Short_Links_Helpers::sanitize_slug( sanitize_text_field( wp_unslash( $_POST['link_prefix'] ) ) ) : '';
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 				$options['nofollow']             = isset( $_POST['nofollow'] ) ? 1 : 0;
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
@@ -2392,11 +2352,11 @@ class Nexura_Short_Links_Admin_Menu {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 				$options['auto_create_pages']    = isset( $_POST['auto_create_pages'] ) ? 1 : 0;
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$options['slug_length']          = isset( $_POST['slug_length'] ) ? absint( $_POST['slug_length'] ) : 6;
+				$options['slug_length']          = isset( $_POST['slug_length'] ) ? min( 20, max( 4, absint( $_POST['slug_length'] ) ) ) : 6;
+				// phpcs:ignore WordPress.Security.NonceVerification.Missing
+				$options['auto_create_types']    = isset( $_POST['auto_create_types'] ) && is_array( $_POST['auto_create_types'] ) ? array_values( array_filter( array_map( 'sanitize_key', wp_unslash( $_POST['auto_create_types'] ) ), 'post_type_exists' ) ) : array();
 			}
 			if ( 'display' === $tab ) {
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$options['password_page']          = isset( $_POST['password_page'] ) ? sanitize_text_field( wp_unslash( $_POST['password_page'] ) ) : '';
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 				$options['display_top_pages']      = isset( $_POST['display_top_pages'] ) ? 1 : 0;
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
@@ -2410,8 +2370,6 @@ class Nexura_Short_Links_Admin_Menu {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 				$options['display_bottom_excerpt'] = isset( $_POST['display_bottom_excerpt'] ) ? 1 : 0;
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$options['default_domain']         = isset( $_POST['default_domain'] ) ? sanitize_text_field( wp_unslash( $_POST['default_domain'] ) ) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 				$options['auto_create_short_link'] = isset( $_POST['auto_create_short_link'] ) ? 1 : 0;
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 				$options['fb_pixel']               = isset( $_POST['fb_pixel'] ) ? sanitize_text_field( wp_unslash( $_POST['fb_pixel'] ) ) : '';
@@ -2420,11 +2378,11 @@ class Nexura_Short_Links_Admin_Menu {
 			}
 			if ( 'reports' === $tab ) {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$options['get_ips_method']      = isset( $_POST['get_ips_method'] ) ? sanitize_text_field( wp_unslash( $_POST['get_ips_method'] ) ) : 'remote_addr';
+				$options['get_ips_method']      = $this->get_posted_choice( 'get_ips_method', array( 'remote_addr', 'recommended', 'x_forwarded', 'x_real_ip', 'cloudflare' ) );
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 				$options['enable_email_digest'] = isset( $_POST['enable_email_digest'] ) ? 1 : 0;
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-				$options['digest_frequency']    = isset( $_POST['digest_frequency'] ) ? sanitize_text_field( wp_unslash( $_POST['digest_frequency'] ) ) : 'daily';
+				$options['digest_frequency']    = $this->get_posted_choice( 'digest_frequency', array( 'daily', 'weekly', 'monthly' ) );
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 				$options['digest_time']         = isset( $_POST['digest_time'] ) ? sanitize_text_field( wp_unslash( $_POST['digest_time'] ) ) : '14:00';
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
@@ -2447,15 +2405,14 @@ class Nexura_Short_Links_Admin_Menu {
 			'tracking'               => 1,
 			'auto_create_posts'      => 0,
 			'auto_create_pages'      => 0,
+			'auto_create_types'      => array(),
 			'slug_length'            => 6,
-			'password_page'          => '',
 			'display_top_pages'      => 0,
 			'display_bottom_pages'   => 0,
 			'display_top_posts'      => 0,
 			'display_bottom_posts'   => 0,
 			'display_top_excerpt'    => 0,
 			'display_bottom_excerpt' => 0,
-			'default_domain'         => site_url(),
 			'auto_create_short_link' => 0,
 			'fb_pixel'               => '',
 			'ga_id'                  => '',
@@ -2567,6 +2524,8 @@ class Nexura_Short_Links_Admin_Menu {
  selected( $options['default_type'], '302' ); ?>>302 (Found)</option>
 										<option value="307" <?php
  selected( $options['default_type'], '307' ); ?>>307 (Temporary)</option>
+										<option value="cloak" <?php selected( $options['default_type'], 'cloak' ); ?>>Cloak (Iframe)</option>
+										<option value="meta" <?php selected( $options['default_type'], 'meta' ); ?>>Meta-Refresh</option>
 									</select>
 								</td>
 							</tr>
@@ -2578,7 +2537,7 @@ class Nexura_Short_Links_Admin_Menu {
  echo esc_attr( $options['link_prefix'] ); ?>" class="regular-text nsl-input">
 									<p class="description">The prefix that comes before your short link's slug.<br>eg. <?php
  echo esc_url( home_url( '/go/short-slug' ) ); ?></p>
-									<p class="description"><strong>Note:</strong> Link prefix will be added to all the new short links generated now onwards. It won't add prefix to existing links.</p>
+									<p class="description"><strong>Note:</strong> The prefix is added to new auto-generated slugs. Custom slugs are used exactly as you type them (e.g. go/promo), and existing links are not changed.</p>
 								</td>
 							</tr>
 							<tr>
@@ -2646,6 +2605,18 @@ class Nexura_Short_Links_Admin_Menu {
  checked( $options['auto_create_posts'], 1 ); ?>> Posts</label>
 										<label><input type="checkbox" name="auto_create_pages" value="1" <?php
  checked( $options['auto_create_pages'], 1 ); ?>> Pages</label>
+										<?php
+										$nexura_post_types = get_post_types(
+											array(
+												'public'   => true,
+												'_builtin' => false,
+											),
+											'objects'
+										);
+										foreach ( $nexura_post_types as $nexura_post_type ) :
+											?>
+											<label><input type="checkbox" name="auto_create_types[]" value="<?php echo esc_attr( $nexura_post_type->name ); ?>" <?php checked( in_array( $nexura_post_type->name, (array) $options['auto_create_types'], true ) ); ?>> <?php echo esc_html( $nexura_post_type->labels->name ); ?></label>
+										<?php endforeach; ?>
 									</div>
 								</td>
 							</tr>
@@ -2656,16 +2627,6 @@ class Nexura_Short_Links_Admin_Menu {
  if ( 'display' === $tab ) : ?>
 						<h3 class="nsl-section-title">Display Options</h3>
 						<table class="form-table">
-							<tr>
-								<th scope="row"><label><?php
- esc_html_e( 'Password Page', 'nexura-short-links' ); ?></label></th>
-								<td>
-									<select name="password_page" class="nsl-input">
-										<option value="">Default password page</option>
-									</select>
-									<p class="description">Select a custom page for password-protected links (optional).</p>
-								</td>
-							</tr>
 							<tr>
 								<th scope="row"><label><?php
  esc_html_e( 'Where to display short URL?', 'nexura-short-links' ); ?></label></th>
@@ -2684,17 +2645,6 @@ class Nexura_Short_Links_Admin_Menu {
 										<label><input type="checkbox" name="display_bottom_excerpt" value="1" <?php
  checked( $options['display_bottom_excerpt'], 1 ); ?>> At the bottom of <strong>Excerpt</strong></label>
 									</div>
-								</td>
-							<tr>
-								<th scope="row"><label><?php
- esc_html_e( 'Default domain', 'nexura-short-links' ); ?></label></th>
-								<td>
-									<select name="default_domain" class="nsl-input">
-										<option value="<?php
- echo esc_attr( site_url() ); ?>"><?php
- echo esc_url( site_url() ); ?></option>
-									</select>
-									<p class="description">When creating a short link and choosing the option All my domains which domain will be used to display the short link?</p>
 								</td>
 							</tr>
 							<tr>
@@ -2823,7 +2773,7 @@ class Nexura_Short_Links_Admin_Menu {
 						</div>
 						<div>
 							<div style="font-size: 11px; text-transform: uppercase; color: #94a3b8; font-weight: bold;"><?php esc_html_e( 'Last Sent', 'nexura-short-links' ); ?></div>
-							<div><?php echo $nexura_digest_last_sent ? esc_html( wp_date( 'd M Y H:i', strtotime( $nexura_digest_last_sent ) ) ) : esc_html__( 'Never', 'nexura-short-links' ); ?></div>
+							<div><?php echo $nexura_digest_last_sent ? esc_html( mysql2date( 'd M Y H:i', $nexura_digest_last_sent ) ) : esc_html__( 'Never', 'nexura-short-links' ); ?></div>
 						</div>
 						<div>
 							<div style="font-size: 11px; text-transform: uppercase; color: #94a3b8; font-weight: bold;"><?php esc_html_e( 'Next Send', 'nexura-short-links' ); ?></div>
@@ -2946,7 +2896,7 @@ class Nexura_Short_Links_Admin_Menu {
 							<img src="<?php echo esc_url( NEXURA_SHORT_LINKS_URL . 'assets/img/icon.png' ); ?>" alt="Nexura Security" style="width: 48px; height: 48px; object-fit: contain;">
 						</div>
 						<h3 style="margin: 0 0 8px; color: #065f46; font-size: 17px; font-weight: 700;"><?php esc_html_e( 'Congratulations!', 'nexura-short-links' ); ?></h3>
-						<p style="color: #374151; font-size: 13px; line-height: 1.6; margin: 0 0 20px;"><?php esc_html_e( 'Nexura Security is actively running. Your website is now 100% safe from malware and attacks.', 'nexura-short-links' ); ?></p>
+						<p style="color: #374151; font-size: 13px; line-height: 1.6; margin: 0 0 20px;"><?php esc_html_e( 'Nexura Security is actively running. Your website is protected against malware and brute-force attacks.', 'nexura-short-links' ); ?></p>
 						<div style="background: linear-gradient(90deg, #059669 0%, #10b981 100%); color: #fff; border-radius: 8px; padding: 11px 16px; font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 8px;">
 							<span style="width: 8px; height: 8px; background: #a7f3d0; border-radius: 50%; animation: nexura-pulse-dot 1.5s infinite;"></span>
 							<?php esc_html_e( 'Monitoring Active', 'nexura-short-links' ); ?>

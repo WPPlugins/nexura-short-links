@@ -26,7 +26,6 @@ class Nexura_Short_Links_Groups_List_Table extends WP_List_Table {
 	 */
 	public function get_columns() {
 		return array(
-			'cb'          => '<input type="checkbox" />',
 			'name'        => esc_html__( 'Name', 'nexura-short-links' ),
 			'description' => esc_html__( 'Description', 'nexura-short-links' ),
 			'count'       => esc_html__( 'Links Count', 'nexura-short-links' ),
@@ -52,21 +51,19 @@ class Nexura_Short_Links_Groups_List_Table extends WP_List_Table {
 		$hidden   = array();
 		$sortable = $this->get_sortable_columns();
 		$this->_column_headers = array( $columns, $hidden, $sortable );
-		$table_groups = $wpdb->prefix . 'nexura_groups';
-		$table_links  = $wpdb->prefix . 'nexura_links';
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		$orderby = isset( $_GET['orderby'] ) ? sanitize_text_field( wp_unslash( $_GET['orderby'] ) ) : 'id';
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		$order   = isset( $_GET['order'] ) ? sanitize_text_field( wp_unslash( $_GET['order'] ) ) : 'DESC';
 
-		$valid_orderby = array( 'id', 'name', 'description' );
+		$valid_orderby = array( 'id', 'name', 'created_at' );
 		if ( ! in_array( $orderby, $valid_orderby, true ) ) {
 			$orderby = 'id';
 		}
 		$order = ( 'asc' === strtolower( $order ) ) ? 'ASC' : 'DESC';
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended
-		$search = isset( $_POST['s'] ) ? sanitize_text_field( wp_unslash( $_POST['s'] ) ) : '';
+		$search = isset( $_REQUEST['s'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['s'] ) ) : '';
 		$where = '1=1';
 		if ( ! empty( $search ) ) {
 			$where .= $wpdb->prepare( ' AND name LIKE %s', '%' . $wpdb->esc_like( $search ) . '%' );
@@ -107,7 +104,7 @@ class Nexura_Short_Links_Groups_List_Table extends WP_List_Table {
 			case 'count':
 				return esc_html( $item['link_count'] );
 			case 'created_at':
-				return esc_html( wp_date( get_option( 'date_format' ), strtotime( $item['created_at'] ) ) );
+				return esc_html( mysql2date( get_option( 'date_format' ), $item['created_at'] ) );
 			default:
 				return '';
 		}
@@ -127,11 +124,5 @@ class Nexura_Short_Links_Groups_List_Table extends WP_List_Table {
 			esc_html( $item['name'] ),
 			$this->row_actions( $actions )
 		);
-	}
-	/**
-	 * Render Checkbox column.
-	 */
-	protected function column_cb( $item ) {
-		return sprintf( '<input type="checkbox" name="group[]" value="%s" />', $item['id'] );
 	}
 }

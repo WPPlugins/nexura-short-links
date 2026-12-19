@@ -1,5 +1,5 @@
 /**
- * Lightweight Local QR Code Generator (ISO/IEC 18004, Byte Mode, EC Level M, Versions 1-10)
+ * Lightweight Local QR Code Generator (ISO/IEC 18004, Byte Mode, EC Level M, Versions 1-15)
  * Zero external dependencies — renders directly to HTML5 Canvas.
  */
 (function (global) {
@@ -68,7 +68,12 @@
 		[7, 196, 18, 4, 31, 0, 0, [6, 22, 38]],
 		[8, 242, 22, 2, 38, 2, 39, [6, 24, 42]],
 		[9, 292, 22, 3, 36, 2, 37, [6, 26, 46]],
-		[10, 346, 26, 4, 43, 1, 44, [6, 28, 50]]
+		[10, 346, 26, 4, 43, 1, 44, [6, 28, 50]],
+		[11, 404, 30, 1, 50, 4, 51, [6, 30, 54]],
+		[12, 466, 22, 6, 36, 2, 37, [6, 32, 58]],
+		[13, 532, 22, 8, 37, 1, 38, [6, 34, 62]],
+		[14, 581, 24, 4, 40, 5, 41, [6, 26, 46, 66]],
+		[15, 655, 24, 5, 41, 5, 42, [6, 26, 48, 70]]
 	];
 
 	function utf8Bytes(str) {
@@ -89,7 +94,7 @@
 	}
 
 	function selectVersion(byteLen) {
-		for (var v = 1; v <= 10; v++) {
+		for (var v = 1; v < VERSIONS_M.length; v++) {
 			var spec = VERSIONS_M[v];
 			var dataCodewords = spec[3] * spec[4] + spec[5] * spec[6];
 			var headerBits = v <= 9 ? 12 : 20; // 4-bit mode + 8/16-bit length
@@ -98,7 +103,7 @@
 				return v;
 			}
 		}
-		return 10;
+		throw new Error('Text is too long for a QR code.');
 	}
 
 	function buildCodewords(bytes, version) {
@@ -217,7 +222,9 @@
 		for (var a = 0; a < coords.length; a++) {
 			for (var b = 0; b < coords.length; b++) {
 				var ar = coords[a], ac = coords[b];
-				if (reserved[ar][ac]) continue;
+				// Only the three finder corners have no alignment pattern; those on the timing lines must be drawn.
+				var last = coords.length - 1;
+				if ((a === 0 && b === 0) || (a === 0 && b === last) || (a === last && b === 0)) continue;
 				for (var dr = -2; dr <= 2; dr++) {
 					for (var dc = -2; dc <= 2; dc++) {
 						var dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
@@ -316,14 +323,16 @@
 
 		for (var i = 0; i < 15; i++) {
 			var bit = (fmtBits >> i) & 1;
-			if (i < 6) masked[8][i] = bit;
-			else if (i === 6) masked[8][7] = bit;
+			// Copy around the top-left finder: down column 8, then along row 8.
+			if (i < 6) masked[i][8] = bit;
+			else if (i === 6) masked[7][8] = bit;
 			else if (i === 7) masked[8][8] = bit;
-			else if (i === 8) masked[7][8] = bit;
-			else masked[14 - i][8] = bit;
+			else if (i === 8) masked[8][7] = bit;
+			else masked[8][14 - i] = bit;
 
-			if (i < 8) masked[size - 1 - i][8] = bit;
-			else masked[8][size - 15 + i] = bit;
+			// Second copy: row 8 at the right edge, column 8 at the bottom edge.
+			if (i < 8) masked[8][size - 1 - i] = bit;
+			else masked[size - 15 + i][8] = bit;
 		}
 		return masked;
 	}
@@ -352,6 +361,20 @@
 				if (sum === 0 || sum === 4) score += 3;
 			}
 		}
+		// Patterns that look like a finder (1011101 with four light modules on one side) confuse scanners.
+		var finderLike = /(?=10111010000|00001011101)/g;
+		var dark = 0;
+		for (var i = 0; i < n; i++) {
+			var row = '', col = '';
+			for (var j = 0; j < n; j++) {
+				row += grid[i][j];
+				col += grid[j][i];
+				dark += grid[i][j];
+			}
+			score += 40 * ((row.match(finderLike) || []).length + (col.match(finderLike) || []).length);
+		}
+		// Keep dark and light modules balanced.
+		score += 10 * Math.floor(Math.abs(dark * 100 / (n * n) - 50) / 5);
 		return score;
 	}
 

@@ -52,13 +52,12 @@ class Nexura_Short_Links_List_Table extends WP_List_Table {
 	 * Render title column.
 	 */
 	protected function column_title( $item ) {
-		$short_link = home_url( '/' . $item['slug'] );
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$page = isset( $_REQUEST['page'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['page'] ) ) : '';
-		$title_raw = ! empty( $item['title'] ) ? $item['title'] : $item['slug'];
+		$short_link = Nexura_Short_Links_Helpers::get_short_url( $item['slug'], $item['custom_domain'] );
+		$page = 'nexura-short-links';
+		$title_raw = ! empty( $item['title'] ) ? $item['title'] : rawurldecode( $item['slug'] );
 		$actions = array(
 			'edit'        => sprintf( '<a href="?page=%s&action=%s&link=%s">%s</a>', $page, 'edit', $item['id'], __( 'Edit', 'nexura-short-links' ) ),
-			'copy'        => sprintf( '<a href="#" onclick="navigator.clipboard.writeText(\'%s\'); alert(\'Copied!\'); return false;">%s</a>', esc_js( $short_link ), __( 'Copy Short Link', 'nexura-short-links' ) ),
+			'copy'        => sprintf( '<a href="#" onclick="nslCopyLink(\'%s\'); return false;">%s</a>', esc_js( $short_link ), __( 'Copy Short Link', 'nexura-short-links' ) ),
 			'qr_code'     => sprintf( '<a href="#" onclick="nslOpenQrModal(\'%s\', \'%s\', \'%s\'); return false;">%s</a>', esc_js( $short_link ), esc_js( $title_raw ), esc_js( $item['slug'] ), __( 'QR Code', 'nexura-short-links' ) ),
 			'statistics'  => sprintf( '<a href="?page=%s&tab=analytics&link_id=%s">%s</a>', $page, $item['id'], __( 'Statistics', 'nexura-short-links' ) ),
 			'preview'     => sprintf( '<a href="%s" target="_blank">%s</a>', esc_url( $short_link ), __( 'Preview', 'nexura-short-links' ) ),
@@ -71,16 +70,16 @@ class Nexura_Short_Links_List_Table extends WP_List_Table {
 		return sprintf( '<div style="display:flex; align-items:center;">%1$s <strong style="color:#1e293b;">%2$s</strong></div> %3$s', $icon, $title, $this->row_actions( $actions ) );
 	}
 	protected function column_slug( $item ) {
-		$short_link = home_url( '/' . $item['slug'] );
-		$title_raw  = ! empty( $item['title'] ) ? $item['title'] : $item['slug'];
+		$short_link = Nexura_Short_Links_Helpers::get_short_url( $item['slug'], $item['custom_domain'] );
+		$title_raw  = ! empty( $item['title'] ) ? $item['title'] : rawurldecode( $item['slug'] );
 		return sprintf(
 			'
 			<div style="display: flex; align-items: center; gap: 5px;">
-				<div style="background: #f1f5f9; border: 1px solid #cbd5e1; padding: 4px 10px; border-radius: 4px; color: #334155; font-family: monospace;">%1$s</div>
-				<button type="button" onclick="navigator.clipboard.writeText(\'%2$s\'); alert(\'Copied!\');" title="%3$s" style="background: none; border: none; cursor: pointer; color: #5b5cff;"><span class="dashicons dashicons-admin-page"></span></button>
+				<div style="background: #f1f5f9; border: 1px solid #cbd5e1; padding: 4px 10px; border-radius: 4px; color: #334155; font-family: monospace; word-break: break-all;">%1$s</div>
+				<button type="button" onclick="nslCopyLink(\'%2$s\');" title="%3$s" style="background: none; border: none; cursor: pointer; color: #5b5cff;"><span class="dashicons dashicons-admin-page"></span></button>
 				<button type="button" onclick="nslOpenQrModal(\'%2$s\', \'%4$s\', \'%5$s\');" title="%6$s" style="background: none; border: none; cursor: pointer; color: #0f766e;"><span class="dashicons dashicons-smartphone"></span></button>
 			</div>',
-			esc_url( $short_link ),
+			esc_html( rawurldecode( $short_link ) ),
 			esc_js( $short_link ),
 			esc_attr__( 'Copy Link', 'nexura-short-links' ),
 			esc_js( $title_raw ),
@@ -153,15 +152,13 @@ class Nexura_Short_Links_List_Table extends WP_List_Table {
 					}
 				}
 				if ( isset( $this->groups_cache[ $item['group_id'] ] ) ) {
-					// phpcs:ignore WordPress.Security.NonceVerification.Recommended
-					$page       = isset( $_REQUEST['page'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['page'] ) ) : '';
 					$group_name = $this->groups_cache[ $item['group_id'] ];
-					$url        = sprintf( '?page=%s&group_filter=%d', $page, $item['group_id'] );
+					$url        = sprintf( '?page=nexura-short-links&group_filter=%d', $item['group_id'] );
 					return sprintf( '<a href="%s">%s</a>', esc_url( $url ), esc_html( $group_name ) );
 				}
 				return '-';
 			case 'created_at':
-				return esc_html( wp_date( 'F j, Y g:i a', strtotime( $item[ $column_name ] ) ) );
+				return esc_html( mysql2date( 'F j, Y g:i a', $item[ $column_name ] ) );
 			default:
 				return ''; // Fallback for unknown columns
 		}
@@ -185,48 +182,18 @@ class Nexura_Short_Links_List_Table extends WP_List_Table {
 		return $actions;
 	}
 	/**
-	 * Process bulk actions.
-	 */
-	public function process_bulk_action() {
-		if ( 'delete' !== $this->current_action() ) {
-			return;
-		}
-		$settings     = get_option( 'nexura_settings', array() );
-		$allowed_caps = array( 'manage_options', 'edit_pages', 'publish_posts', 'edit_posts' );
-		$cap          = isset( $settings['minimum_role'] ) && in_array( $settings['minimum_role'], $allowed_caps, true ) ? $settings['minimum_role'] : 'manage_options';
-		if ( ! current_user_can( $cap ) ) {
-			return;
-		}
-		check_admin_referer( 'bulk-' . $this->_args['plural'] );
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-		$link_ids = isset( $_POST['link'] ) && is_array( $_POST['link'] ) ? array_map( 'absint', $_POST['link'] ) : array();
-		$link_ids = array_filter( $link_ids );
-		if ( empty( $link_ids ) ) {
-			return;
-		}
-		global $wpdb;
-		foreach ( $link_ids as $id ) {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$wpdb->delete( $wpdb->prefix . 'nexura_links', array( 'id' => $id ), array( '%d' ) );
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$wpdb->delete( $wpdb->prefix . 'nexura_clicks', array( 'link_id' => $id ), array( '%d' ) );
-		}
-	}
-	/**
 	 * Prepare items for the table.
 	 */
 	public function prepare_items() {
 		global $wpdb;
-		$table_name = $wpdb->prefix . 'nexura_links';
 		$per_page = 20;
 		$columns  = $this->get_columns();
 		$hidden   = array();
 		$sortable = $this->get_sortable_columns();
 		$this->_column_headers = array( $columns, $hidden, $sortable );
-		$this->process_bulk_action();
 		// Fetch items from database
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended
-		$search_query = isset( $_POST['s'] ) ? sanitize_text_field( wp_unslash( $_POST['s'] ) ) : '';
+		$search_query = isset( $_REQUEST['s'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['s'] ) ) : '';
 		$where = 'WHERE 1=1';
 		if ( ! empty( $search_query ) ) {
 			$where .= $wpdb->prepare( ' AND (title LIKE %s OR slug LIKE %s OR target_url LIKE %s)', '%' . $wpdb->esc_like( $search_query ) . '%', '%' . $wpdb->esc_like( $search_query ) . '%', '%' . $wpdb->esc_like( $search_query ) . '%' );
